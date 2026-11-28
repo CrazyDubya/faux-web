@@ -8,7 +8,7 @@ import {
 } from '../types';
 import { createLedgerService } from '../services/ledger';
 import { requireCapability, requireAccountAccess, validateTransactionAccess } from '../middleware/auth';
-import { checkTransactionRateLimit, checkDailyAmountLimit } from '../middleware/rate-limit';
+import { checkTransactionRateLimit, checkDailyAmountLimit, recordDailyAmount } from '../middleware/rate-limit';
 import { Errors, errorResponse, handleError } from '../utils/errors';
 
 type Env = {
@@ -61,6 +61,9 @@ transactions.post(
         ...request,
         agent_id: agentId,
       });
+
+      // Count only transactions that actually posted toward the daily limit
+      await recordDailyAmount(c, request.amount.value);
 
       // Format amount for response
       const response = {
