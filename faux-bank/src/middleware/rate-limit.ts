@@ -186,6 +186,31 @@ export async function checkDailyAmountLimit(
 /**
  * Get cooldown duration based on violation count (escalating backoff)
  */
+/**
+ * Record an accepted transaction's amount in agent_rate_limits so that
+ * checkDailyAmountLimit has something to sum. Call after the daily check passes.
+ * Nothing wrote to this table before, so the daily limit was never enforced.
+ */
+export async function recordDailyAmount(c: Context, amount: number): Promise<void> {
+  const agent = c.get('agent') as Agent | undefined;
+  if (!agent) {
+    return;
+  }
+
+  const now = new Date();
+  const windowStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours(), now.getMinutes()).toISOString();
+
+  await c.env.DB
+    .prepare(
+      `INSERT INTO agent_rate_limits (agent_id, window_start, window_type, transaction_count, amount_total)
+       VALUES (?, ?, 'MINUTE', 1, ?)
+       ON CONFLICT (agent_id, window_start, window_type)
+       DO UPDATE SET transaction_count = transaction_count + 1, amount_total = amount_total + excluded.amount_total`
+    )
+    .bind(agent.id, windowStart, amount)
+    .run();
+}
+
 function getCooldownSeconds(violations: number): number {
   switch (violations) {
     case 1:
