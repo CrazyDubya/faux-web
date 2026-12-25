@@ -230,6 +230,7 @@ describe('Zod Schema Validation - TransactionType', () => {
       'DEPOSIT', 'WITHDRAWAL', 'TRANSFER', 'PAYMENT',
       'FEE', 'INTEREST', 'ADJUSTMENT', 'AUTHORIZATION',
       'CAPTURE', 'REFUND', 'CHARGEBACK', 'REVERSAL',
+      'ACH_DEBIT', 'WIRE_IN', 'LOAN_PAYMENT', 'FX_CONVERSION',
     ];
     validTypes.forEach(type => {
       const result = TransactionType.safeParse(type);
@@ -238,7 +239,7 @@ describe('Zod Schema Validation - TransactionType', () => {
   });
 
   it('should reject invalid transaction types', () => {
-    const invalidTypes = ['INVALID', 'transfer', '', '123', 'WIRE_IN', 'ACH_DEBIT'];
+    const invalidTypes = ['INVALID', 'transfer', '', '123', 'WIRE_SIDEWAYS', 'ach_debit'];
     invalidTypes.forEach(type => {
       const result = TransactionType.safeParse(type);
       expect(result.success).toBe(false);

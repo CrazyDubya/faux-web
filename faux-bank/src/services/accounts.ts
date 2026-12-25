@@ -3,15 +3,15 @@ import {
   Account,
   AccountStatus,
   AccountTypeCode,
-  SegmentCode,
   CreateAccountRequest,
   UpdateAccountRequest,
   FreezeAccountRequest,
-  Amount,
 } from '../types';
 import { generateAccountId, isValidAccountId, isValidTypeSegmentCombination } from '../utils/account-id';
 import { Errors } from '../utils/errors';
-import { createLedgerService, LedgerService } from './ledger';
+import { getNow } from '../utils/clock';
+import { createLedgerService } from './ledger';
+import { FX_POSITION_ACCOUNTS, SYSTEM_ACCOUNTS } from './system-accounts';
 
 /**
  * Account Service
@@ -43,7 +43,12 @@ export function createAccountService(db: D1Database): AccountService {
 
       // Generate account ID
       const accountId = generateAccountId(request.type, request.segment);
-      const now = new Date().toISOString();
+      const now = (await getNow(db)).toISOString();
+      const currency = request.currency ?? request.initial_deposit?.currency ?? 'FXUSD';
+
+      if (request.initial_deposit && request.initial_deposit.currency !== currency) {
+        throw Errors.currencyMismatch(currency, request.initial_deposit.currency);
+      }
 
       // Determine initial configuration based on account type
       const config = getAccountTypeConfig(request.type);
@@ -65,7 +70,7 @@ export function createAccountService(db: D1Database): AccountService {
           request.owner_id,
           request.name || null,
           'ACTIVE',
-          'FXUSD',
+          currency,
           0, // balance_available
           0, // balance_ledger
           0, // balance_pending
@@ -85,7 +90,8 @@ export function createAccountService(db: D1Database): AccountService {
         await ledger.postTransaction({
           type: 'DEPOSIT',
           amount: request.initial_deposit,
-          debit_account: 'CH-COMM-SEEDBANK-AA', // Central liquidity pool
+          debit_account:
+            currency === 'FXUSD' ? SYSTEM_ACCOUNTS.LIQUIDITY : FX_POSITION_ACCOUNTS[currency],
           credit_account: accountId,
           memo: 'Initial deposit',
           agent_id: agentId,

@@ -23,6 +23,10 @@ class_name = "AccountLedger"
 tag = "v1"
 new_classes = ["AccountLedger"]
 
+# End-of-day processing, shortly after midnight UTC for the day just ended
+[triggers]
+crons = ["5 0 * * *"]
+
 # Environment variables
 [vars]
 ENVIRONMENT = "development"

@@ -25,11 +25,9 @@ export function rateLimitMiddleware() {
 
     if (!agent) {
       // No rate limiting for unauthenticated requests (they'll fail auth anyway)
-      await next();
-      return;
+      return next();
     }
 
-    const db = c.env.DB;
     const kv = c.env.SESSIONS;
 
     // Get current window (minute)
@@ -95,7 +93,7 @@ export function rateLimitMiddleware() {
     c.header('X-RateLimit-Limit', agent.requests_per_minute.toString());
     c.header('X-RateLimit-Remaining', Math.max(0, agent.requests_per_minute - state.request_count).toString());
 
-    await next();
+    return next();
   };
 }
 
