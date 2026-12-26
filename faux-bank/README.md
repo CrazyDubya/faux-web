@@ -122,9 +122,28 @@ Authorization: Bearer {agent_token}
 }
 ```
 
+### Banking Services
+
+| Area | Base path | Covers |
+|------|-----------|--------|
+| Customers | `/v1/customers` | Identity verification (CIP), risk rating, beneficial owners |
+| Cards | `/v1/cards` | Issuance, activation, PIN, blocking, replacement, spend controls |
+| Transfers | `/v1/transfers/ach`, `/v1/transfers/wire` | ACH batches and returns, wires with sanctions screening and recall |
+| Loans | `/v1/loans` | Amortization, payments, escrow, payoff quotes, delinquency |
+| FX | `/v1/fx` | Rates, quotes, conversions |
+| Regulatory | `/v1/regulatory` | CTRs, SARs, sanctions screening |
+| Operations | `/v1/operations` | End-of-day jobs, statements, merchant settlements |
+| Teller cash | `POST /v1/transactions/cash` | Cash deposits and withdrawals, which feed CTRs |
+
+Each area has its own capabilities (for example `CARD_ISSUE`, `LOAN_SERVICE`), granted at registration according to agent type. Agents registered before these existed must register again to receive them.
+
+A customer must pass CIP (`POST /v1/customers/:id/cip`) before cards, loans, ACH or wires are available to them.
+
+End-of-day processing runs from a daily cron trigger. To exercise it without waiting, advance time with `run_jobs`.
+
 ## Currency
 
-All amounts are in FauxUSD (FXUSD), specified in cents (smallest currency unit):
+Amounts are specified in cents and default to FauxUSD (FXUSD). Accounts can also be opened in FXEUR or FXGBP and funded through the FX service (smallest currency unit):
 
 - `100` = F$1.00
 - `150000` = F$1,500.00
@@ -143,7 +162,15 @@ All amounts are in FauxUSD (FXUSD), specified in cents (smallest currency unit):
 | FB-3001 | TRANSACTION | Insufficient funds    |
 | FB-3002 | TRANSACTION | Limit exceeded        |
 | FB-3003 | TRANSACTION | Duplicate transaction |
+| FB-3006 | TRANSACTION | FX rate unavailable   |
+| FB-3007 | TRANSACTION | FX quote expired      |
+| FB-4004 | COMPLIANCE  | Sanctions match       |
+| FB-4006 | COMPLIANCE  | Identity verification required |
 | FB-5001 | RATE_LIMIT  | Too many requests     |
+| FB-6xxx | CARD        | Card errors           |
+| FB-7xxx | TRANSFER    | ACH and wire errors   |
+| FB-8xxx | LOAN        | Loan errors           |
+| FB-9003 | SYSTEM      | Job already run       |
 
 ## Testing Features
 
@@ -164,7 +191,8 @@ POST /v1/testing/network/inject-failure
 ```bash
 POST /v1/testing/time/advance
 {
-  "advance_by": "P30D"  # Advance 30 days
+  "advance_by": "P30D",  # Advance 30 days
+  "run_jobs": true       # Run each day's end-of-day jobs (31 days at most)
 }
 ```
 

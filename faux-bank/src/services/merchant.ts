@@ -12,7 +12,10 @@ import {
 import { generateAuthorizationId, generateUUID } from '../utils/ids';
 import { Errors } from '../utils/errors';
 import { isValidAccountId } from '../utils/account-id';
-import { createLedgerService, LedgerService } from './ledger';
+import { getNow } from '../utils/clock';
+import { createLedgerService } from './ledger';
+import { createCardService } from './cards';
+import { checkFailureInjection } from './failure-injection';
 
 /**
  * Merchant Service
@@ -46,10 +49,10 @@ export interface MerchantService {
     agentId?: string
   ): Promise<Transaction>;
 
-  void(
-    authorizationId: string,
-    agentId?: string
-  ): Promise<void>;
+  void(authorizationId: string): Promise<void>;
+
+  /** Expire stale authorizations and release the funds they hold. */
+  expireAuthorizations(asOf: string): Promise<{ expired: number; released: number }>;
 
   getAuthorization(authorizationId: string): Promise<Authorization | null>;
 
@@ -67,11 +70,37 @@ export interface MerchantService {
 
 export function createMerchantService(db: D1Database): MerchantService {
   const ledger = createLedgerService(db);
+  const cards = createCardService(db);
+
+  /** Close an authorization and return its uncaptured hold to the customer. */
+  async function releaseHold(
+    authorization: Authorization,
+    status: 'VOIDED' | 'EXPIRED'
+  ): Promise<number> {
+    const remaining = authorization.amount.value - authorization.amount_captured;
+    const now = (await getNow(db)).toISOString();
+
+    await db.batch([
+      db.prepare(`UPDATE authorizations SET status = ? WHERE id = ?`)
+        .bind(status, authorization.id),
+      db.prepare(
+        `UPDATE accounts SET
+          balance_available = balance_available + ?,
+          balance_held = balance_held - ?,
+          updated_at = ?
+         WHERE id = ?`
+      ).bind(remaining, remaining, now, authorization.customer_account_id),
+    ]);
+
+    const card = await cards.getCardByToken(authorization.card_token);
+    if (card) await cards.releaseSpend(card.id, remaining, authorization.created_at);
+    return remaining;
+  }
 
   return {
     async authorize(
       request: CardAuthorizationRequest,
-      agentId?: string
+      _agentId?: string
     ) {
       // Validate merchant account
       if (!isValidAccountId(request.merchant_account)) {
@@ -90,10 +119,9 @@ export function createMerchantService(db: D1Database): MerchantService {
       }
 
       // Look up customer account from card token
-      // In a real system, this would involve a card token vault
-      // For simulation, we'll extract the account ID from the token or look it up
-      const customerAccountId = await resolveCardToken(db, request.card_token);
-      if (!customerAccountId) {
+      const resolved = await resolveCardToken(db, request.card_token);
+      const customerAccountId = resolved?.accountId;
+      if (!resolved || !customerAccountId) {
         return {
           authorization_id: generateAuthorizationId(),
           status: 'DECLINED' as AuthorizationStatus,
@@ -160,13 +188,37 @@ export function createMerchantService(db: D1Database): MerchantService {
         };
       }
 
+      if (request.amount.currency !== customerAccount.currency) {
+        throw Errors.currencyMismatch(customerAccount.currency, request.amount.currency);
+      }
+
+      // An issued card adds its own status, expiry and spend controls
+      if (resolved.cardId) {
+        const control = await cards.checkControls(resolved.cardId, {
+          amount: request.amount.value,
+          merchant_category_code: request.merchant_category_code,
+          international: request.international,
+          atm: request.channel === 'ATM',
+          online: request.channel === 'ONLINE',
+        });
+        if (!control.approved) {
+          return {
+            authorization_id: generateAuthorizationId(),
+            status: 'DECLINED' as AuthorizationStatus,
+            decline_reason: control.decline_reason,
+            amount_authorized: { value: 0, currency: request.amount.currency },
+            expires_at: new Date().toISOString(),
+          };
+        }
+      }
+
       // Check for failure injection (testing)
       const shouldFail = await checkFailureInjection(db, 'FAUXVISA', request.amount.value);
       if (shouldFail) {
         return {
           authorization_id: generateAuthorizationId(),
           status: 'DECLINED' as AuthorizationStatus,
-          decline_reason: shouldFail as DeclineReason,
+          decline_reason: FAILURE_DECLINE_REASONS[shouldFail] ?? 'INSUFFICIENT_FUNDS',
           amount_authorized: { value: 0, currency: request.amount.currency },
           expires_at: new Date().toISOString(),
         };
@@ -174,7 +226,7 @@ export function createMerchantService(db: D1Database): MerchantService {
 
       // Create authorization
       const authorizationId = generateAuthorizationId();
-      const now = new Date();
+      const now = await getNow(db);
       const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000); // 7 days
 
       // Place hold on customer account
@@ -183,8 +235,8 @@ export function createMerchantService(db: D1Database): MerchantService {
           `INSERT INTO authorizations (
             id, merchant_account_id, card_token, customer_account_id,
             amount, currency, status, order_reference, capture_mode,
-            metadata, created_at, expires_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            metadata, created_at, expires_at, card_id, merchant_category_code
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).bind(
           authorizationId,
           request.merchant_account,
@@ -197,7 +249,9 @@ export function createMerchantService(db: D1Database): MerchantService {
           request.capture_mode,
           request.metadata ? JSON.stringify(request.metadata) : null,
           now.toISOString(),
-          expiresAt.toISOString()
+          expiresAt.toISOString(),
+          resolved.cardId ?? null,
+          request.merchant_category_code ?? null
         ),
 
         // Place hold on customer account
@@ -209,6 +263,10 @@ export function createMerchantService(db: D1Database): MerchantService {
            WHERE id = ?`
         ).bind(request.amount.value, request.amount.value, now.toISOString(), customerAccountId),
       ]);
+
+      if (resolved.cardId) {
+        await cards.recordSpend(resolved.cardId, request.amount.value);
+      }
 
       return {
         authorization_id: authorizationId,
@@ -234,7 +292,7 @@ export function createMerchantService(db: D1Database): MerchantService {
       }
 
       // Check if expired
-      if (new Date(authorization.expires_at) < new Date()) {
+      if (new Date(authorization.expires_at) < (await getNow(db))) {
         throw Errors.validationError({
           authorization_id: ['Authorization has expired'],
         });
@@ -249,7 +307,7 @@ export function createMerchantService(db: D1Database): MerchantService {
         });
       }
 
-      const now = new Date();
+      const now = await getNow(db);
       const settlesAt = new Date(now.getTime() + 24 * 60 * 60 * 1000); // T+1
 
       // Create transaction and update balances
@@ -357,7 +415,7 @@ export function createMerchantService(db: D1Database): MerchantService {
       return refundTransaction;
     },
 
-    async void(authorizationId: string, agentId?: string) {
+    async void(authorizationId: string) {
       const authorization = await this.getAuthorization(authorizationId);
 
       if (!authorization) {
@@ -372,27 +430,21 @@ export function createMerchantService(db: D1Database): MerchantService {
         });
       }
 
-      const now = new Date().toISOString();
+      await releaseHold(authorization, 'VOIDED');
+    },
 
-      // Release hold and update authorization
-      await db.batch([
-        db.prepare(
-          `UPDATE authorizations SET status = 'VOIDED' WHERE id = ?`
-        ).bind(authorizationId),
+    async expireAuthorizations(asOf: string) {
+      const result = await db
+        .prepare(`SELECT * FROM authorizations WHERE status = 'APPROVED' AND expires_at < ?`)
+        .bind(asOf)
+        .all();
 
-        db.prepare(
-          `UPDATE accounts SET
-            balance_available = balance_available + ?,
-            balance_held = balance_held - ?,
-            updated_at = ?
-           WHERE id = ?`
-        ).bind(
-          authorization.amount.value - authorization.amount_captured,
-          authorization.amount.value - authorization.amount_captured,
-          now,
-          authorization.customer_account_id
-        ),
-      ]);
+      let released = 0;
+      const authorizations = (result.results || []).map(mapRowToAuthorization);
+      for (const authorization of authorizations) {
+        released += await releaseHold(authorization, 'EXPIRED');
+      }
+      return { expired: authorizations.length, released };
     },
 
     async getAuthorization(authorizationId: string): Promise<Authorization | null> {
@@ -423,8 +475,13 @@ export function createMerchantService(db: D1Database): MerchantService {
 
       const chargebackAmount = amount?.value || transaction.amount.value;
       const chargebackId = generateAuthorizationId().replace('AUTH', 'CHB');
-      const now = new Date();
+      const now = await getNow(db);
       const respondBy = new Date(now.getTime() + 10 * 24 * 60 * 60 * 1000); // 10 days
+
+      const customerAccount = await ledger.getAccount(transaction.debit_account);
+      if (!customerAccount) {
+        throw Errors.accountNotFound(transaction.debit_account);
+      }
 
       // Create dispute record
       await db
@@ -437,7 +494,7 @@ export function createMerchantService(db: D1Database): MerchantService {
         .bind(
           chargebackId,
           transactionId,
-          'UNKNOWN', // Would normally look up customer
+          customerAccount.owner_id,
           reasonCode,
           'OPEN',
           respondBy.toISOString(),
@@ -471,67 +528,26 @@ export function createMerchantService(db: D1Database): MerchantService {
  * Resolve a card token to an account ID
  * In a real system, this would involve secure token vault lookup
  */
-async function resolveCardToken(db: D1Database, cardToken: string): Promise<string | null> {
-  // For simulation, we support tokens in format:
-  // - CARD-{account_id} - direct account reference
-  // - Standard tokens looked up in a token table
+async function resolveCardToken(
+  db: D1Database,
+  cardToken: string
+): Promise<{ accountId: string; cardId?: string } | null> {
+  const card = await createCardService(db).getCardByToken(cardToken);
+  if (card) return { accountId: card.account_id, cardId: card.id };
 
+  // Test shorthand: CARD-{account_id} charges the account directly, with no
+  // issued card behind it (format: CARD-XX-RETL-XXXXXXXX-XX)
   if (cardToken.startsWith('CARD-') && cardToken.includes('-RETL-')) {
-    // Extract account ID from token (format: CARD-XX-RETL-XXXXXXXX-XX)
-    const accountId = cardToken.substring(5);
-    return accountId;
+    return { accountId: cardToken.substring(5) };
   }
 
-  // Look up in token table (if we had one)
-  // For now, return null for unknown tokens
   return null;
 }
 
-/**
- * Check if a failure should be injected (for testing)
- */
-async function checkFailureInjection(
-  db: D1Database,
-  network: string,
-  amount: number
-): Promise<DeclineReason | null> {
-  const result = await db
-    .prepare(
-      `SELECT failure_type, probability, filters FROM failure_injections
-       WHERE network = ? AND active = 1 AND expires_at > datetime('now')`
-    )
-    .bind(network)
-    .first();
-
-  if (!result) {
-    return null;
-  }
-
-  // Check probability
-  if (Math.random() > (result.probability as number)) {
-    return null;
-  }
-
-  // Check filters
-  if (result.filters) {
-    const filters = JSON.parse(result.filters as string);
-    if (filters.amount_above && amount < filters.amount_above) {
-      return null;
-    }
-    if (filters.amount_below && amount > filters.amount_below) {
-      return null;
-    }
-  }
-
-  // Map failure type to decline reason
-  const failureMap: Record<string, DeclineReason> = {
-    DECLINED: 'INSUFFICIENT_FUNDS',
-    FRAUD_SUSPECTED: 'FRAUD_SUSPECTED',
-    LIMIT_EXCEEDED: 'LIMIT_EXCEEDED',
-  };
-
-  return failureMap[result.failure_type as string] || 'INSUFFICIENT_FUNDS';
-}
+/** How each injected failure surfaces to a merchant. */
+const FAILURE_DECLINE_REASONS: Record<string, DeclineReason> = {
+  DECLINED: 'INSUFFICIENT_FUNDS',
+};
 
 /**
  * Map a database row to an Authorization object

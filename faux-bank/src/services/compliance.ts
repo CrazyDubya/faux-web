@@ -10,7 +10,7 @@ import {
   KycVerificationRequest,
   Amount,
 } from '../types';
-import { generateDisputeId, generateKycId, generateUUID } from '../utils/ids';
+import { generateDisputeId, generateKycId } from '../utils/ids';
 import { Errors } from '../utils/errors';
 import { createLedgerService } from './ledger';
 
