@@ -59,6 +59,9 @@ import { SYSTEM_ACCOUNTS } from './system-accounts';
  * balance edit.
  */
 
+/** How long a payoff quote is customarily good for. */
+const PAYOFF_QUOTE_DAYS = 10;
+
 export interface ListLoansOptions {
   customer_id?: string;
   status?: LoanStatus;
@@ -380,9 +383,8 @@ export function createLoanService(db: D1Database): LoanService {
         if (existing) throw Errors.duplicateTransaction(request.idempotency_key);
       }
 
-      const paymentAmount = request.amount.value;
       const currency = request.amount.currency;
-      if (paymentAmount <= 0) throw Errors.invalidAmount('Amount must be positive');
+      if (request.amount.value <= 0) throw Errors.invalidAmount('Amount must be positive');
 
       const accruedInterest = microsToCents(loan.accrued_interest_micros);
       const escrowDue = loan.escrow.enabled ? loan.escrow.monthly_amount : 0;
@@ -391,9 +393,15 @@ export function createLoanService(db: D1Database): LoanService {
       const maxPayoff = request.principal_only
         ? loan.current_principal
         : loan.current_principal + accruedInterest + loan.fees_due;
-      if (paymentAmount > maxPayoff) {
-        throw Errors.paymentExceedsPayoff(loanId, maxPayoff, paymentAmount);
+      // The exception is a payoff quote paid early: it includes interest up to its
+      // good-through date, so collect only what is owed now and leave the rest.
+      const mostAccepted = request.principal_only
+        ? maxPayoff
+        : (await this.getPayoffQuote(loanId)).total_payoff.value;
+      if (request.amount.value > mostAccepted) {
+        throw Errors.paymentExceedsPayoff(loanId, maxPayoff, request.amount.value);
       }
+      const paymentAmount = Math.min(request.amount.value, maxPayoff);
 
       // Regulation Z requires a periodic payment to cover interest, principal
       // and escrow before any fees. Whatever remains reduces principal early.
@@ -587,7 +595,7 @@ export function createLoanService(db: D1Database): LoanService {
         loan_id: loanId,
         payment_id: paymentId,
         transaction_ids: transactionIds,
-        amount: request.amount,
+        amount: { value: paymentAmount, currency },
         applied_to_interest: toInterest,
         applied_to_principal: toPrincipal,
         applied_to_escrow: toEscrow,
@@ -602,8 +610,7 @@ export function createLoanService(db: D1Database): LoanService {
       if (!loan) throw Errors.loanNotFound(loanId);
 
       const today = toBusinessDate((await getNow(db)).toISOString());
-      // A payoff quote is customarily good for ten days.
-      const goodThrough = request.payoff_date ?? addDays(today, 10);
+      const goodThrough = request.payoff_date ?? addDays(today, PAYOFF_QUOTE_DAYS);
 
       if (goodThrough < today) {
         throw Errors.validationError({

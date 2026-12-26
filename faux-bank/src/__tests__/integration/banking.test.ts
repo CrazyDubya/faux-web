@@ -309,6 +309,20 @@ describe('loans', () => {
     await pay(100, 409);
   });
 
+  it('accepts a default payoff quote paid early, collecting only what is owed', async () => {
+    const { account, loan, pay, get } = await setup();
+    await bank.advance(10, true);
+    const owed = (await bank.call('GET', `/loans/${loan.id}/payoff?payoff_date=2026-06-11`)).total_payoff.value;
+    const quote = (await bank.call('GET', `/loans/${loan.id}/payoff`)).total_payoff.value;
+    expect(quote).toBeGreaterThan(owed);
+    const before = (await bank.balance(account)).ledger;
+
+    await pay(quote + 1, 422);
+    expect((await pay(quote)).amount.value).toBe(owed);
+    expect((await bank.balance(account)).ledger).toBe(before - owed);
+    expect(await get()).toMatchObject({ status: 'PAID_OFF', current_principal: 0 });
+  });
+
   it('ages an unpaid loan through default to charge-off', async () => {
     const { loan, get } = await setup();
     for (let i = 0; i < 4; i++) await bank.advance(31, true);
