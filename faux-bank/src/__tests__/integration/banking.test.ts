@@ -475,6 +475,7 @@ describe('regulatory reporting', () => {
     const { reports } = await bank.call('GET', '/regulatory/sars');
     expect(reports).toHaveLength(1);
     expect(reports[0].activity_type).toBe('STRUCTURING');
+    expect(reports[0].narrative).toContain('totalling F$19,000.00');
     expect((await bank.call('GET', '/regulatory/ctrs')).reports).toHaveLength(0);
   });
 });

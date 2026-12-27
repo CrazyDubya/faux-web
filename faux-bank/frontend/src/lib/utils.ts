@@ -41,7 +41,7 @@ export function formatDateTime(date: string): string {
   })
 }
 
-const ACRONYMS = /\b(ach|fx|ctr|id)\b/gi
+const ACRONYMS = /\b(ach|fx|ctr|sar|id)\b/gi
 
 /** ACH_CREDIT becomes "ACH credit", UNDER_REVIEW "Under review". */
 export function humanize(code: string): string {
