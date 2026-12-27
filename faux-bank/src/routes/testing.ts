@@ -1,6 +1,5 @@
 import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
-import { z } from 'zod';
 import {
   FailureInjectionRequest,
   TimeAdvanceRequest,
@@ -8,11 +7,42 @@ import {
 } from '../types';
 import { generateFailureId } from '../utils/ids';
 import { Errors, errorResponse, handleError } from '../utils/errors';
+import { getNow } from '../utils/clock';
+import { addDays, toBusinessDate } from '../utils/dates';
+import { generateDeterministicAccountId } from '../utils/account-id';
+import { createMerchantService } from '../services/merchant';
+import { createSchedulerService } from '../services/scheduler';
+import { ALL_SYSTEM_ACCOUNT_IDS } from '../services/system-accounts';
 
 type Env = {
   DB: D1Database;
   SESSIONS: KVNamespace;
 };
+
+/** Longest advance that may also run end-of-day jobs, to bound one request. */
+const MAX_JOB_DAYS = 31;
+
+/** Tables cleared by a reset before the rows they reference, children first. */
+const DEPENDENT_TABLES = [
+  'fx_conversions',
+  'fx_quotes',
+  'merchant_settlements',
+  'statements',
+  'interest_accruals',
+  'scheduled_job_runs',
+  'currency_transaction_reports',
+  'suspicious_activity_reports',
+  'sanctions_screenings',
+  'escrow_analyses',
+  'loan_payments',
+  'loan_schedule',
+  'loans',
+  'wire_transfers',
+  'ach_transfers',
+  'ach_batches',
+  'card_events',
+  'card_spend',
+];
 
 const testing = new Hono<{ Bindings: Env }>();
 
@@ -129,34 +159,34 @@ testing.post(
       const request = c.req.valid('json');
       const db = c.env.DB;
 
-      // Get current simulated time
       const current = await db
-        .prepare(`SELECT current_time, time_offset_seconds FROM simulated_time WHERE id = 1`)
+        .prepare(`SELECT time_offset_seconds FROM simulated_time WHERE id = 1`)
         .first();
-
-      const previousTime = current?.current_time as string || new Date().toISOString();
       const previousOffset = (current?.time_offset_seconds as number) || 0;
+      const previous = await getNow(db);
+      const previousTime = previous.toISOString();
 
-      let newTime: Date;
-      let additionalOffset: number;
+      const additionalOffset = request.advance_to
+        ? Math.floor((new Date(request.advance_to).getTime() - previous.getTime()) / 1000)
+        : parseDuration(request.advance_by!);
+      const newTime = new Date(previous.getTime() + additionalOffset * 1000);
 
-      if (request.advance_to) {
-        newTime = new Date(request.advance_to);
-        additionalOffset = Math.floor((newTime.getTime() - new Date(previousTime).getTime()) / 1000);
-      } else if (request.advance_by) {
-        // Parse ISO 8601 duration (simplified)
-        additionalOffset = parseDuration(request.advance_by);
-        newTime = new Date(new Date(previousTime).getTime() + additionalOffset * 1000);
-      } else {
-        throw Errors.validationError({
-          advance_by: ['Either advance_by or advance_to must be provided'],
-        });
+      if (request.run_jobs) {
+        if (additionalOffset < 0) {
+          throw Errors.validationError({ run_jobs: ['Cannot run jobs while moving back in time'] });
+        }
+        if (additionalOffset > MAX_JOB_DAYS * 86400) {
+          throw Errors.validationError({
+            run_jobs: [`Advance at most ${MAX_JOB_DAYS} days at a time when running jobs`],
+          });
+        }
       }
 
-      // Update simulated time
+      // Update simulated time. "current_time" must stay quoted: unquoted it is
+      // SQLite's built-in wall clock.
       await db
         .prepare(
-          `UPDATE simulated_time SET current_time = ?, time_offset_seconds = ? WHERE id = 1`
+          `UPDATE simulated_time SET "current_time" = ?, time_offset_seconds = ? WHERE id = 1`
         )
         .bind(newTime.toISOString(), previousOffset + additionalOffset)
         .run();
@@ -164,16 +194,25 @@ testing.post(
       // Trigger time-dependent events (in a real system, this would be more sophisticated)
       const events: string[] = [];
 
-      // Expire old authorizations
-      const expiredAuths = await db
-        .prepare(
-          `UPDATE authorizations SET status = 'EXPIRED'
-           WHERE status = 'APPROVED' AND expires_at < ?`
-        )
-        .bind(newTime.toISOString())
-        .run();
-      if (expiredAuths.meta.changes > 0) {
-        events.push(`Expired ${expiredAuths.meta.changes} authorization(s)`);
+      // Expire old authorizations, releasing the funds they hold
+      const authorizations = await createMerchantService(db).expireAuthorizations(
+        newTime.toISOString()
+      );
+      if (authorizations.expired > 0) {
+        events.push(`Expired ${authorizations.expired} authorization(s)`);
+      }
+
+      // Close out each day passed over
+      if (request.run_jobs) {
+        const scheduler = createSchedulerService(db);
+        const today = toBusinessDate(newTime.toISOString());
+        for (let day = toBusinessDate(previousTime); day < today; day = addDays(day, 1)) {
+          for (const run of await scheduler.runEndOfDay(day)) {
+            if (run.records_processed > 0 || run.status === 'FAILED') {
+              events.push(`${day} ${run.job_name}: ${run.status}, ${run.records_processed} record(s)`);
+            }
+          }
+        }
       }
 
       // Expire KYC verifications
@@ -217,11 +256,11 @@ testing.get(
       const db = c.env.DB;
 
       const result = await db
-        .prepare(`SELECT current_time, time_offset_seconds FROM simulated_time WHERE id = 1`)
+        .prepare(`SELECT time_offset_seconds FROM simulated_time WHERE id = 1`)
         .first();
 
       return c.json({
-        current_time: result?.current_time || new Date().toISOString(),
+        current_time: (await getNow(db)).toISOString(),
         time_offset_seconds: result?.time_offset_seconds || 0,
         real_time: new Date().toISOString(),
       });
@@ -239,23 +278,22 @@ testing.post(
   zValidator('json', ResetEnvironmentRequest.optional()),
   async (c) => {
     try {
-      const request = c.req.valid('json') || {};
+      const request: Partial<ResetEnvironmentRequest> = c.req.valid('json') || {};
       const db = c.env.DB;
 
       const preserveAccounts = request.preserve_accounts || [];
       const preserveAgents = request.preserve_agents ?? true;
 
       // Build list of accounts to preserve (including system accounts)
-      const systemAccounts = [
-        'CH-COMM-SEEDBANK-AA',
-        'CH-COMM-FEEINCOM-BB',
-        'CH-COMM-INTEREST-CC',
-        'CH-COMM-EXTERNAL-DD',
-      ];
+      const systemAccounts = [...ALL_SYSTEM_ACCOUNT_IDS];
+      const preservedList = preserveAccounts.map(() => '?').join(',');
       const allPreserved = [...systemAccounts, ...preserveAccounts];
 
       // Clear tables in order (respecting foreign keys)
       const statements = [
+        // Clear records that hang off accounts, customers and transactions
+        ...DEPENDENT_TABLES.map((table) => db.prepare(`DELETE FROM ${table}`)),
+
         // Clear audit logs
         db.prepare(`DELETE FROM audit_logs`),
 
@@ -270,19 +308,23 @@ testing.post(
 
         // Clear authorizations
         db.prepare(`DELETE FROM authorizations`),
+        db.prepare(`DELETE FROM cards`),
+        db.prepare(`DELETE FROM beneficial_owners`),
+        db.prepare(`DELETE FROM customer_risk_history`),
 
-        // Clear transactions (except those involving preserved accounts)
+        // Clear transactions. System accounts are the far side of almost every
+        // entry, so only a preserved customer account keeps its history.
         db.prepare(
           `DELETE FROM transactions WHERE
-           debit_account_id NOT IN (${allPreserved.map(() => '?').join(',')}) AND
-           credit_account_id NOT IN (${allPreserved.map(() => '?').join(',')})`
-        ).bind(...allPreserved, ...allPreserved),
+           debit_account_id NOT IN (${preservedList}) AND
+           credit_account_id NOT IN (${preservedList})`
+        ).bind(...preserveAccounts, ...preserveAccounts),
 
         // Clear failure injections
         db.prepare(`DELETE FROM failure_injections`),
 
         // Reset simulated time
-        db.prepare(`UPDATE simulated_time SET current_time = datetime('now'), time_offset_seconds = 0`),
+        db.prepare(`UPDATE simulated_time SET "current_time" = datetime('now'), time_offset_seconds = 0`),
       ];
 
       // Clear accounts if not preserving
@@ -301,12 +343,20 @@ testing.post(
 
       // Clear non-system customers
       statements.push(
-        db.prepare(`DELETE FROM customers WHERE type NOT IN ('SYSTEM')`)
+        db.prepare(`DELETE FROM customers WHERE type NOT IN ('SYSTEM')
+           AND id NOT IN (SELECT owner_id FROM accounts)`)
       );
 
       await db.batch(statements);
 
       // Reset system account balances
+      await db
+        .prepare(
+          `UPDATE accounts SET balance_available = 0, balance_ledger = 0,
+             balance_pending = 0, balance_held = 0
+           WHERE owner_id IN ('SYSTEM', 'EXTERNAL')`
+        )
+        .run();
       await db
         .prepare(
           `UPDATE accounts SET
@@ -367,8 +417,8 @@ async function seedScenario(db: D1Database, scenario: string): Promise<void> {
     // Create demo retail customer
     await db
       .prepare(
-        `INSERT OR IGNORE INTO customers (id, type, name, status, kyc_status, created_at, updated_at)
-         VALUES ('CUST-DEMO-RETAIL', 'INDIVIDUAL', 'Demo Retail Customer', 'ACTIVE', 'VERIFIED', ?, ?)`
+        `INSERT OR IGNORE INTO customers (id, type, name, status, kyc_status, cip_status, created_at, updated_at)
+         VALUES ('CUST-DEMO-RETAIL', 'INDIVIDUAL', 'Demo Retail Customer', 'ACTIVE', 'VERIFIED', 'VERIFIED', ?, ?)`
       )
       .bind(now, now)
       .run();
@@ -382,7 +432,7 @@ async function seedScenario(db: D1Database, scenario: string): Promise<void> {
           created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
-        'CH-RETL-DEMOUSER-AB',
+        generateDeterministicAccountId('CH', 'RETL', 'DEMOUSER'),
         'CH',
         'RETL',
         'CUST-DEMO-RETAIL',
@@ -402,7 +452,7 @@ async function seedScenario(db: D1Database, scenario: string): Promise<void> {
           created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
-        'SV-RETL-DEMOUSER-CD',
+        generateDeterministicAccountId('SV', 'RETL', 'DEMOUSER'),
         'SV',
         'RETL',
         'CUST-DEMO-RETAIL',
@@ -421,8 +471,8 @@ async function seedScenario(db: D1Database, scenario: string): Promise<void> {
     // Create demo merchant
     await db
       .prepare(
-        `INSERT OR IGNORE INTO customers (id, type, name, status, kyc_status, created_at, updated_at)
-         VALUES ('CUST-DEMO-MERCHANT', 'BUSINESS', 'Demo Merchant', 'ACTIVE', 'VERIFIED', ?, ?)`
+        `INSERT OR IGNORE INTO customers (id, type, name, status, kyc_status, cip_status, created_at, updated_at)
+         VALUES ('CUST-DEMO-MERCHANT', 'BUSINESS', 'Demo Merchant', 'ACTIVE', 'VERIFIED', 'VERIFIED', ?, ?)`
       )
       .bind(now, now)
       .run();
@@ -436,7 +486,7 @@ async function seedScenario(db: D1Database, scenario: string): Promise<void> {
           created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
-        'MC-COMM-DEMOMERC-EF',
+        generateDeterministicAccountId('MC', 'COMM', 'DEMOMERC'),
         'MC',
         'COMM',
         'CUST-DEMO-MERCHANT',
@@ -455,7 +505,7 @@ async function seedScenario(db: D1Database, scenario: string): Promise<void> {
           created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
-        'CH-COMM-DEMOMERC-GH',
+        generateDeterministicAccountId('CH', 'COMM', 'DEMOMERC'),
         'CH',
         'COMM',
         'CUST-DEMO-MERCHANT',

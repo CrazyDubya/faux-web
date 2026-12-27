@@ -122,10 +122,9 @@ merchant.post(
   async (c) => {
     try {
       const { authorization_id } = c.req.valid('json');
-      const agentId = c.get('agentId');
 
       const merchantService = createMerchantService(c.env.DB);
-      await merchantService.void(authorization_id, agentId);
+      await merchantService.void(authorization_id);
 
       return c.json({ success: true });
     } catch (error) {

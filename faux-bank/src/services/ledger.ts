@@ -1,4 +1,4 @@
-import { D1Database } from '@cloudflare/workers-types';
+import { D1Database, D1PreparedStatement } from '@cloudflare/workers-types';
 import {
   Account,
   Transaction,
@@ -7,12 +7,12 @@ import {
   AccountStatus,
   Amount,
   AccountBalances,
-  formatAmount,
-  CreateTransactionRequest,
 } from '../types';
 import { generateUUID } from '../utils/ids';
-import { Errors, FauxBankAPIError } from '../utils/errors';
+import { Errors } from '../utils/errors';
 import { isValidAccountId } from '../utils/account-id';
+import { getNow } from '../utils/clock';
+import { applyCursor, encodeCursor } from '../utils/cursor';
 
 /**
  * Core Ledger Service
@@ -25,6 +25,14 @@ export interface LedgerService {
   getAccount(accountId: string): Promise<Account | null>;
   getBalance(accountId: string): Promise<AccountBalances>;
   postTransaction(request: PostTransactionRequest): Promise<Transaction>;
+  /**
+   * Post several entries atomically. `extraStatements` run in the same SQL
+   * transaction, so domain records cannot drift from the ledger.
+   */
+  postBatch(
+    requests: PostTransactionRequest[],
+    extraStatements?: D1PreparedStatement[]
+  ): Promise<Transaction[]>;
   getTransaction(transactionId: string): Promise<Transaction | null>;
   getTransactionHistory(
     accountId: string,
@@ -34,6 +42,12 @@ export interface LedgerService {
 }
 
 export interface PostTransactionRequest {
+  /** Pre-assigned ID, for callers that reference the entry in the same batch. */
+  id?: string;
+  /** Post even if the debit overdraws the account (bank-initiated entries). */
+  allow_overdraft?: boolean;
+  /** Timestamp override used by end-of-day jobs. */
+  effective_at?: string;
   type: TransactionType;
   amount: Amount;
   debit_account: string;
@@ -107,150 +121,163 @@ export function createLedgerService(db: D1Database): LedgerService {
     },
 
     async postTransaction(request: PostTransactionRequest): Promise<Transaction> {
-      // Validate account IDs
-      if (!isValidAccountId(request.debit_account)) {
-        throw Errors.invalidAccountFormat(request.debit_account);
-      }
-      if (!isValidAccountId(request.credit_account)) {
-        throw Errors.invalidAccountFormat(request.credit_account);
-      }
+      const [transaction] = await this.postBatch([request]);
+      return transaction;
+    },
 
-      // Validate amount
-      if (request.amount.value <= 0) {
-        throw Errors.invalidAmount('Amount must be positive');
-      }
+    async postBatch(
+      requests: PostTransactionRequest[],
+      extraStatements: D1PreparedStatement[] = []
+    ): Promise<Transaction[]> {
+      const accounts = new Map<string, Account>();
+      const available = new Map<string, number>();
 
-      // Check for duplicate transaction via idempotency key
-      if (request.idempotency_key) {
-        const existing = await db
-          .prepare(`SELECT id FROM transactions WHERE idempotency_key = ?`)
-          .bind(request.idempotency_key)
-          .first();
+      const load = async (accountId: string): Promise<Account> => {
+        const cached = accounts.get(accountId);
+        if (cached) return cached;
 
-        if (existing) {
-          throw Errors.duplicateTransaction(request.idempotency_key);
-        }
-      }
+        const account = await this.getAccount(accountId);
+        if (!account) throw Errors.accountNotFound(accountId);
+        if (account.status === 'FROZEN') throw Errors.accountFrozen(accountId);
+        if (account.status === 'CLOSED') throw Errors.accountClosed(accountId);
 
-      // Fetch both accounts
-      const [debitAccount, creditAccount] = await Promise.all([
-        this.getAccount(request.debit_account),
-        this.getAccount(request.credit_account),
-      ]);
-
-      if (!debitAccount) {
-        throw Errors.accountNotFound(request.debit_account);
-      }
-      if (!creditAccount) {
-        throw Errors.accountNotFound(request.credit_account);
-      }
-
-      // Check account statuses
-      if (debitAccount.status === 'FROZEN') {
-        throw Errors.accountFrozen(request.debit_account);
-      }
-      if (debitAccount.status === 'CLOSED') {
-        throw Errors.accountClosed(request.debit_account);
-      }
-      if (creditAccount.status === 'FROZEN') {
-        throw Errors.accountFrozen(request.credit_account);
-      }
-      if (creditAccount.status === 'CLOSED') {
-        throw Errors.accountClosed(request.credit_account);
-      }
-
-      // Check currency match
-      if (debitAccount.currency !== creditAccount.currency) {
-        throw Errors.currencyMismatch(debitAccount.currency, creditAccount.currency);
-      }
-
-      // Calculate available funds (including overdraft)
-      const availableFunds =
-        debitAccount.balances.available.value + debitAccount.overdraft_limit;
-
-      // Check sufficient funds
-      if (request.amount.value > availableFunds) {
-        throw Errors.insufficientFunds(
-          request.debit_account,
-          availableFunds,
-          request.amount.value
-        );
-      }
-
-      // Generate transaction ID
-      const transactionId = generateUUID();
-      const now = new Date().toISOString();
-
-      // Execute double-entry transaction atomically
-      // D1 doesn't support true transactions yet, so we'll use a batch
-      const statements = [
-        // Insert transaction record
-        db.prepare(
-          `INSERT INTO transactions (
-            id, type, status, debit_account_id, credit_account_id,
-            amount, currency, reference, memo, idempotency_key,
-            parent_transaction_id, agent_id, session_id, metadata,
-            created_at, posted_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).bind(
-          transactionId,
-          request.type,
-          'POSTED',
-          request.debit_account,
-          request.credit_account,
-          request.amount.value,
-          request.amount.currency,
-          request.reference || null,
-          request.memo || null,
-          request.idempotency_key || null,
-          request.parent_transaction_id || null,
-          request.agent_id || null,
-          request.session_id || null,
-          request.metadata ? JSON.stringify(request.metadata) : null,
-          now,
-          now
-        ),
-
-        // Debit the source account
-        db.prepare(
-          `UPDATE accounts SET
-            balance_available = balance_available - ?,
-            balance_ledger = balance_ledger - ?,
-            updated_at = ?
-           WHERE id = ?`
-        ).bind(request.amount.value, request.amount.value, now, request.debit_account),
-
-        // Credit the destination account
-        db.prepare(
-          `UPDATE accounts SET
-            balance_available = balance_available + ?,
-            balance_ledger = balance_ledger + ?,
-            updated_at = ?
-           WHERE id = ?`
-        ).bind(request.amount.value, request.amount.value, now, request.credit_account),
-      ];
-
-      await db.batch(statements);
-
-      // Return the created transaction
-      return {
-        id: transactionId,
-        type: request.type,
-        status: 'POSTED',
-        amount: request.amount,
-        debit_account: request.debit_account,
-        credit_account: request.credit_account,
-        reference: request.reference,
-        memo: request.memo,
-        idempotency_key: request.idempotency_key,
-        parent_transaction_id: request.parent_transaction_id,
-        agent_id: request.agent_id,
-        session_id: request.session_id,
-        metadata: request.metadata,
-        created_at: now,
-        posted_at: now,
-        risk_score: 0,
+        accounts.set(accountId, account);
+        available.set(accountId, account.balances.available.value);
+        return account;
       };
+
+      const now = (await getNow(db)).toISOString();
+      const statements: D1PreparedStatement[] = [];
+      const posted: Transaction[] = [];
+
+      for (const request of requests) {
+        // Validate account IDs
+        if (!isValidAccountId(request.debit_account)) {
+          throw Errors.invalidAccountFormat(request.debit_account);
+        }
+        if (!isValidAccountId(request.credit_account)) {
+          throw Errors.invalidAccountFormat(request.credit_account);
+        }
+
+        // Validate amount
+        if (request.amount.value <= 0) {
+          throw Errors.invalidAmount('Amount must be positive');
+        }
+
+        // Check for duplicate transaction via idempotency key
+        if (request.idempotency_key) {
+          const existing = await db
+            .prepare(`SELECT id FROM transactions WHERE idempotency_key = ?`)
+            .bind(request.idempotency_key)
+            .first();
+
+          if (existing) {
+            throw Errors.duplicateTransaction(request.idempotency_key);
+          }
+        }
+
+        const debitAccount = await load(request.debit_account);
+        const creditAccount = await load(request.credit_account);
+
+        // Both accounts and the amount must agree on currency
+        if (debitAccount.currency !== creditAccount.currency) {
+          throw Errors.currencyMismatch(debitAccount.currency, creditAccount.currency);
+        }
+        if (request.amount.currency !== debitAccount.currency) {
+          throw Errors.currencyMismatch(debitAccount.currency, request.amount.currency);
+        }
+
+        // Check sufficient funds (including overdraft), counting the effect of
+        // earlier entries in the same batch
+        const balance = available.get(request.debit_account)!;
+        const availableFunds = balance + debitAccount.overdraft_limit;
+        if (!request.allow_overdraft && request.amount.value > availableFunds) {
+          throw Errors.insufficientFunds(
+            request.debit_account,
+            availableFunds,
+            request.amount.value
+          );
+        }
+        available.set(request.debit_account, balance - request.amount.value);
+        available.set(
+          request.credit_account,
+          available.get(request.credit_account)! + request.amount.value
+        );
+
+        const transactionId = request.id ?? generateUUID();
+        const timestamp = request.effective_at ?? now;
+
+        statements.push(
+          // Insert transaction record
+          db.prepare(
+            `INSERT INTO transactions (
+              id, type, status, debit_account_id, credit_account_id,
+              amount, currency, reference, memo, idempotency_key,
+              parent_transaction_id, agent_id, session_id, metadata,
+              created_at, posted_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).bind(
+            transactionId,
+            request.type,
+            'POSTED',
+            request.debit_account,
+            request.credit_account,
+            request.amount.value,
+            request.amount.currency,
+            request.reference || null,
+            request.memo || null,
+            request.idempotency_key || null,
+            request.parent_transaction_id || null,
+            request.agent_id || null,
+            request.session_id || null,
+            request.metadata ? JSON.stringify(request.metadata) : null,
+            timestamp,
+            timestamp
+          ),
+
+          // Debit the source account
+          db.prepare(
+            `UPDATE accounts SET
+              balance_available = balance_available - ?,
+              balance_ledger = balance_ledger - ?,
+              updated_at = ?
+             WHERE id = ?`
+          ).bind(request.amount.value, request.amount.value, now, request.debit_account),
+
+          // Credit the destination account
+          db.prepare(
+            `UPDATE accounts SET
+              balance_available = balance_available + ?,
+              balance_ledger = balance_ledger + ?,
+              updated_at = ?
+             WHERE id = ?`
+          ).bind(request.amount.value, request.amount.value, now, request.credit_account)
+        );
+
+        posted.push({
+          id: transactionId,
+          type: request.type,
+          status: 'POSTED',
+          amount: request.amount,
+          debit_account: request.debit_account,
+          credit_account: request.credit_account,
+          reference: request.reference,
+          memo: request.memo,
+          idempotency_key: request.idempotency_key,
+          parent_transaction_id: request.parent_transaction_id,
+          agent_id: request.agent_id,
+          session_id: request.session_id,
+          metadata: request.metadata,
+          created_at: timestamp,
+          posted_at: timestamp,
+          risk_score: 0,
+        });
+      }
+
+      // A D1 batch is a single SQL transaction: every entry lands or none do
+      await db.batch([...statements, ...extraStatements]);
+
+      return posted;
     },
 
     async getTransaction(transactionId: string): Promise<Transaction | null> {
@@ -297,11 +324,10 @@ export function createLedgerService(db: D1Database): LedgerService {
       }
 
       if (options.cursor) {
-        query += ` AND created_at < ?`;
-        params.push(options.cursor);
+        query = applyCursor(query, params, options.cursor);
       }
 
-      query += ` ORDER BY created_at DESC LIMIT ?`;
+      query += ` ORDER BY created_at DESC, id DESC LIMIT ?`;
       params.push(limit + 1); // Fetch one extra to determine if there's a next page
 
       const results = await db
@@ -313,8 +339,8 @@ export function createLedgerService(db: D1Database): LedgerService {
 
       let next_cursor: string | undefined;
       if (transactions.length > limit) {
-        const lastTx = transactions.pop()!;
-        next_cursor = lastTx.created_at;
+        transactions.pop();
+        next_cursor = encodeCursor(transactions[transactions.length - 1]);
       }
 
       return { transactions, next_cursor };

@@ -10,6 +10,14 @@ import { merchant } from './routes/merchant';
 import { agents } from './routes/agents';
 import { compliance } from './routes/compliance';
 import { testing } from './routes/testing';
+import { customers } from './routes/customers';
+import { cards } from './routes/cards';
+import { transfers } from './routes/transfers';
+import { loans } from './routes/loans';
+import { fx } from './routes/fx';
+import { regulatory } from './routes/regulatory';
+import { operations } from './routes/operations';
+import { runScheduledCycle } from './services/scheduler';
 import { authMiddleware } from './middleware/auth';
 import { rateLimitMiddleware } from './middleware/rate-limit';
 import { AccountLedger } from './durable-objects/account-ledger';
@@ -99,6 +107,13 @@ protectedRoutes.route('/accounts', accounts);
 protectedRoutes.route('/transactions', transactions);
 protectedRoutes.route('/commercial/merchant', merchant);
 protectedRoutes.route('/compliance', compliance);
+protectedRoutes.route('/customers', customers);
+protectedRoutes.route('/cards', cards);
+protectedRoutes.route('/transfers', transfers);
+protectedRoutes.route('/loans', loans);
+protectedRoutes.route('/fx', fx);
+protectedRoutes.route('/regulatory', regulatory);
+protectedRoutes.route('/operations', operations);
 
 // Testing routes - SECURITY: Protected in production
 const testingRouter = new Hono<{ Bindings: Env }>();
@@ -184,4 +199,19 @@ app.onError((err, c) => {
 });
 
 // Export for Cloudflare Workers
-export default app;
+export default {
+  fetch: app.fetch,
+
+  // Cron trigger: end-of-day processing for the day that just ended
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+    ctx.waitUntil(
+      runScheduledCycle(env.DB).then((runs) => {
+        for (const run of runs) {
+          if (run.status === 'FAILED') {
+            console.error(`Job ${run.job_name} failed for ${run.business_date}: ${run.error}`);
+          }
+        }
+      })
+    );
+  },
+};

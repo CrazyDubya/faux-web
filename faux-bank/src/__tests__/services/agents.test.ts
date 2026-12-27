@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createAgentService } from '../../services/agents';
-import type { Agent, AgentCapability } from '../../types';
+import type { Agent } from '../../types';
 
 // Mock D1 Database
 const createMockD1 = () => {

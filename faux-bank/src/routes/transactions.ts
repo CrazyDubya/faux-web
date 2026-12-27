@@ -2,12 +2,16 @@ import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import {
+  CashTransactionRequest,
   CreateTransactionRequest,
   TransactionType,
   formatAmount,
 } from '../types';
+import { createCustomerService } from '../services/customers';
 import { createLedgerService } from '../services/ledger';
 import { requireCapability, requireAccountAccess, validateTransactionAccess } from '../middleware/auth';
+import { SYSTEM_ACCOUNTS } from '../services/system-accounts';
+import { assertAccountAccess, withMovementLimits } from './helpers';
 import { checkTransactionRateLimit, checkDailyAmountLimit, recordDailyAmount } from '../middleware/rate-limit';
 import { Errors, errorResponse, handleError } from '../utils/errors';
 
@@ -72,6 +76,45 @@ transactions.post(
       };
 
       return c.json(response, 201);
+    } catch (error) {
+      return errorResponse(c, handleError(error));
+    }
+  }
+);
+
+/**
+ * POST /transactions/cash - Teller cash deposit or withdrawal
+ * Cash activity feeds currency transaction reporting.
+ */
+transactions.post(
+  '/cash',
+  requireCapability('PAYMENT_INITIATE'),
+  zValidator('json', CashTransactionRequest),
+  async (c) => {
+    try {
+      const request = c.req.valid('json');
+      assertAccountAccess(c, request.account_id);
+
+      const isDeposit = request.type === 'DEPOSIT';
+      if (!isDeposit) {
+        const account = await createLedgerService(c.env.DB).getAccount(request.account_id);
+        if (!account) throw Errors.accountNotFound(request.account_id);
+        await createCustomerService(c.env.DB).assertCanTransact(account.owner_id);
+      }
+
+      const transaction = await withMovementLimits(c, request.amount.value, () =>
+        createLedgerService(c.env.DB).postTransaction({
+          type: request.type,
+          amount: request.amount,
+          debit_account: isDeposit ? SYSTEM_ACCOUNTS.EXTERNAL : request.account_id,
+          credit_account: isDeposit ? request.account_id : SYSTEM_ACCOUNTS.EXTERNAL,
+          memo: request.memo ?? (isDeposit ? 'Cash deposit' : 'Cash withdrawal'),
+          idempotency_key: request.idempotency_key,
+          agent_id: c.get('agentId'),
+        })
+      );
+
+      return c.json({ ...transaction, amount: formatAmount(transaction.amount) }, 201);
     } catch (error) {
       return errorResponse(c, handleError(error));
     }

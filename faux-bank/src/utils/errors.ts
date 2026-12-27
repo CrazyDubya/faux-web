@@ -204,6 +204,205 @@ export const Errors = {
       400,
       { validation_errors: errors }
     ),
+
+  // ---------------------------------------------------------------------------
+  // FX
+  // ---------------------------------------------------------------------------
+
+  fxRateUnavailable: (base: string, quote: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.FX_RATE_UNAVAILABLE,
+      `No exchange rate available for ${base}/${quote}`,
+      422,
+      { base_currency: base, quote_currency: quote }
+    ),
+
+  fxQuoteExpired: (quoteId: string, expiredAt: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.FX_QUOTE_EXPIRED,
+      'Exchange rate quote has expired',
+      422,
+      { quote_id: quoteId, expired_at: expiredAt }
+    ),
+
+  // ---------------------------------------------------------------------------
+  // Customers and compliance
+  // ---------------------------------------------------------------------------
+
+  customerNotFound: (customerId: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.CUSTOMER_NOT_FOUND,
+      `Customer ${customerId} not found`,
+      404,
+      { customer_id: customerId }
+    ),
+
+  cipRequired: (customerId: string, cipStatus: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.CIP_REQUIRED,
+      'Customer identification program check must be completed first',
+      403,
+      { customer_id: customerId, cip_status: cipStatus }
+    ),
+
+  sanctionsMatch: (subjectName: string, score: number, screeningId: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.SANCTIONS_MATCH,
+      'Subject matched a sanctions list entry and requires review',
+      403,
+      { subject_name: subjectName, match_score: score, screening_id: screeningId }
+    ),
+
+  reportNotFound: (reportId: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.REPORT_NOT_FOUND,
+      `Report ${reportId} not found`,
+      404,
+      { report_id: reportId }
+    ),
+
+  // ---------------------------------------------------------------------------
+  // Cards
+  // ---------------------------------------------------------------------------
+
+  cardNotFound: (cardId: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.CARD_NOT_FOUND,
+      `Card ${cardId} not found`,
+      404,
+      { card_id: cardId }
+    ),
+
+  cardNotActive: (cardId: string, status: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.CARD_NOT_ACTIVE,
+      `Card is ${status.toLowerCase()} and cannot be used`,
+      403,
+      { card_id: cardId, status }
+    ),
+
+  cardExpired: (cardId: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.CARD_EXPIRED,
+      'Card has expired',
+      403,
+      { card_id: cardId }
+    ),
+
+  cardLimitExceeded: (cardId: string, limitType: string, limit: number, attempted: number) =>
+    new FauxBankAPIError(
+      ERROR_CODES.CARD_LIMIT_EXCEEDED,
+      `Card ${limitType} limit exceeded`,
+      422,
+      { card_id: cardId, limit_type: limitType, limit, attempted }
+    ),
+
+  // ---------------------------------------------------------------------------
+  // External transfers
+  // ---------------------------------------------------------------------------
+
+  transferNotFound: (transferId: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.TRANSFER_NOT_FOUND,
+      `Transfer ${transferId} not found`,
+      404,
+      { transfer_id: transferId }
+    ),
+
+  invalidRoutingNumber: (routingNumber: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.INVALID_ROUTING_NUMBER,
+      'Routing number failed checksum validation',
+      400,
+      { routing_number: routingNumber }
+    ),
+
+  sameDayLimitExceeded: (limit: number, attempted: number) =>
+    new FauxBankAPIError(
+      ERROR_CODES.SAME_DAY_LIMIT_EXCEEDED,
+      'Amount exceeds the Same Day ACH per-transaction limit',
+      422,
+      { limit, attempted }
+    ),
+
+  transferNotCancelable: (transferId: string, status: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.TRANSFER_NOT_CANCELABLE,
+      `Cannot cancel a transfer in ${status} status`,
+      409,
+      { transfer_id: transferId, status }
+    ),
+
+  screeningRequired: (transferId: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.SCREENING_REQUIRED,
+      'Transfer must clear sanctions screening before it can be released',
+      403,
+      { transfer_id: transferId }
+    ),
+
+  transferFinal: (transferId: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.TRANSFER_FINAL,
+      'Settled wires are final and cannot be reversed; request a recall instead',
+      409,
+      { transfer_id: transferId }
+    ),
+
+  returnWindowExpired: (transferId: string, deadline: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.RETURN_WINDOW_EXPIRED,
+      'The return window for this entry has closed',
+      422,
+      { transfer_id: transferId, return_deadline: deadline }
+    ),
+
+  // ---------------------------------------------------------------------------
+  // Lending
+  // ---------------------------------------------------------------------------
+
+  loanNotFound: (loanId: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.LOAN_NOT_FOUND,
+      `Loan ${loanId} not found`,
+      404,
+      { loan_id: loanId }
+    ),
+
+  loanNotActive: (loanId: string, status: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.LOAN_NOT_ACTIVE,
+      `Loan is ${status.toLowerCase()} and cannot be serviced`,
+      409,
+      { loan_id: loanId, status }
+    ),
+
+  invalidLoanTerms: (reason: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.INVALID_LOAN_TERMS,
+      `Invalid loan terms: ${reason}`,
+      400
+    ),
+
+  paymentExceedsPayoff: (loanId: string, payoff: number, attempted: number) =>
+    new FauxBankAPIError(
+      ERROR_CODES.PAYMENT_EXCEEDS_PAYOFF,
+      'Payment exceeds the outstanding payoff amount',
+      422,
+      { loan_id: loanId, payoff, attempted }
+    ),
+
+  // ---------------------------------------------------------------------------
+  // Operations
+  // ---------------------------------------------------------------------------
+
+  jobAlreadyRun: (jobName: string, businessDate: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.JOB_ALREADY_RUN,
+      `${jobName} has already completed for ${businessDate}`,
+      409,
+      { job_name: jobName, business_date: businessDate }
+    ),
 };
 
 /**

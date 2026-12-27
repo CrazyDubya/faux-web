@@ -37,7 +37,7 @@ export class AccountLedger extends DurableObject {
   private state: AccountState | null = null;
   private holds: Map<string, HoldRequest> = new Map();
 
-  constructor(ctx: DurableObjectState, env: unknown) {
+  constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
   }
 

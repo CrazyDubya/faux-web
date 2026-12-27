@@ -1,4 +1,4 @@
-import { Context, Next } from 'hono';
+import { Context, MiddlewareHandler, Next } from 'hono';
 import { Agent, AgentCapability } from '../types';
 import { createAgentService } from '../services/agents';
 import { Errors, errorResponse } from '../utils/errors';
@@ -18,7 +18,7 @@ declare module 'hono' {
 /**
  * Authenticate agent via Bearer token
  */
-export function authMiddleware() {
+export function authMiddleware(): MiddlewareHandler {
   return async (c: Context, next: Next) => {
     const authHeader = c.req.header('Authorization');
 
@@ -53,7 +53,7 @@ export function authMiddleware() {
 /**
  * Require specific capability
  */
-export function requireCapability(capability: AgentCapability) {
+export function requireCapability(capability: AgentCapability): MiddlewareHandler {
   return async (c: Context, next: Next) => {
     const agent = c.get('agent');
 
@@ -73,7 +73,7 @@ export function requireCapability(capability: AgentCapability) {
  * Check account access for an agent (middleware version)
  * Use when accountId is in path params
  */
-export function checkAccountAccess(accountId: string) {
+export function checkAccountAccess(accountId: string): MiddlewareHandler {
   return async (c: Context, next: Next) => {
     const agent = c.get('agent');
     const agentService = createAgentService(c.env.DB);
@@ -90,7 +90,7 @@ export function checkAccountAccess(accountId: string) {
  * SECURITY FIX: Middleware to check account access from path param
  * Extracts accountId from path and validates agent has access
  */
-export function requireAccountAccess(paramName: string = 'accountId') {
+export function requireAccountAccess(paramName: string = 'accountId'): MiddlewareHandler {
   return async (c: Context, next: Next) => {
     const agent = c.get('agent');
     const accountId = c.req.param(paramName);
@@ -100,8 +100,7 @@ export function requireAccountAccess(paramName: string = 'accountId') {
     }
 
     if (!accountId) {
-      await next();
-      return;
+      return next();
     }
 
     const agentService = createAgentService(c.env.DB);
@@ -143,7 +142,7 @@ export async function validateTransactionAccess(
 /**
  * Optional authentication - sets agent if token provided, but doesn't require it
  */
-export function optionalAuthMiddleware() {
+export function optionalAuthMiddleware(): MiddlewareHandler {
   return async (c: Context, next: Next) => {
     const authHeader = c.req.header('Authorization');
 
@@ -160,6 +159,6 @@ export function optionalAuthMiddleware() {
       }
     }
 
-    await next();
+    return next();
   };
 }
