@@ -160,7 +160,7 @@ export const CustomerProfile = z.object({
   pep_status: z.boolean().default(false),
   sanctions_screened_at: z.string().datetime().optional(),
 
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
   created_at: z.string().datetime(),
   updated_at: z.string().datetime(),
 });
@@ -211,7 +211,7 @@ export const UpdateCustomerRequest = z.object({
   phones: z.array(PhoneNumber).max(5).optional(),
   addresses: z.array(Address).max(5).optional(),
   status: CustomerStatus.optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 });
 export type UpdateCustomerRequest = z.infer<typeof UpdateCustomerRequest>;
 

@@ -122,6 +122,12 @@ describe('cards', () => {
     expect((await bank.call('GET', `/cards/${card.id}`)).status).toBe('CLOSED');
   });
 
+  it('changes only the controls named', async () => {
+    const { card } = await setup({ daily_limit: 60_000, international_allowed: true, blocked_merchant_categories: ['7995'] });
+    const updated = await bank.call('PATCH', `/cards/${card.id}/controls`, { single_transaction_limit: 1_000 });
+    expect(updated.controls).toEqual({ ...card.controls, single_transaction_limit: 1_000 });
+  });
+
   it('does not activate a card by blocking and unblocking it', async () => {
     const { account } = await setup();
     const { card } = await bank.call('POST', '/cards', { account_id: account, product: 'DEBIT', form_factor: 'PHYSICAL', cardholder_name: 'A Q' }, 201);

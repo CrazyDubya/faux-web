@@ -46,22 +46,25 @@ export type CardBlockReason = z.infer<typeof CardBlockReason>;
  * Per-card spend controls, evaluated at authorization time in addition to the
  * account's own limits. A card can be more restrictive than its account but
  * never more permissive.
+ *
+ * Fields carry no defaults: a partial update would apply them, resetting every
+ * control it did not mention. New cards start from the card service's defaults.
  */
 export const CardControls = z.object({
   /** Maximum value of any single authorization. */
-  single_transaction_limit: z.number().int().nonnegative().default(100000),
+  single_transaction_limit: z.number().int().nonnegative(),
   /** Rolling limit across a calendar day. */
-  daily_limit: z.number().int().nonnegative().default(500000),
+  daily_limit: z.number().int().nonnegative(),
   /** Rolling limit across a calendar month. */
-  monthly_limit: z.number().int().nonnegative().default(5000000),
+  monthly_limit: z.number().int().nonnegative(),
   /** Merchant category codes the card may be used at; empty means all. */
-  allowed_merchant_categories: z.array(z.string().max(8)).max(50).default([]),
+  allowed_merchant_categories: z.array(z.string().max(8)).max(50),
   /** Merchant category codes explicitly refused. */
-  blocked_merchant_categories: z.array(z.string().max(8)).max(50).default([]),
-  international_allowed: z.boolean().default(false),
-  atm_allowed: z.boolean().default(true),
-  online_allowed: z.boolean().default(true),
-  contactless_allowed: z.boolean().default(true),
+  blocked_merchant_categories: z.array(z.string().max(8)).max(50),
+  international_allowed: z.boolean(),
+  atm_allowed: z.boolean(),
+  online_allowed: z.boolean(),
+  contactless_allowed: z.boolean(),
 });
 export type CardControls = z.infer<typeof CardControls>;
 
@@ -93,7 +96,7 @@ export const Card = z.object({
   /** Set when this card replaces an earlier one. */
   replaces_card_id: z.string().optional(),
 
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
   created_at: z.string().datetime(),
   updated_at: z.string().datetime(),
   issued_at: z.string().datetime().optional(),
@@ -139,7 +142,7 @@ export const IssueCardRequest = z.object({
   credit_limit: z.number().int().positive().max(100_000_000).optional(),
   /** Card validity in months; defaults to a typical three-year term. */
   validity_months: z.number().int().min(1).max(120).default(36),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 });
 export type IssueCardRequest = z.infer<typeof IssueCardRequest>;
 

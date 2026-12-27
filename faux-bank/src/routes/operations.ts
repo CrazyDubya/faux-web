@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { zValidator } from '@hono/zod-validator';
+import { zValidator } from '../middleware/validate';
 import { z } from 'zod';
 import { AccountId, GenerateStatementRequest, RunJobRequest, ScheduledJobName } from '../types';
 import { accountScope } from '../services/account-scope';

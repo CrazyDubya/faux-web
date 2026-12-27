@@ -42,7 +42,7 @@ export const ScheduledJobRun = z.object({
   /** Net value moved by the run, for reconciliation. */
   total_amount: z.number().int().default(0),
   error: z.string().max(1000).optional(),
-  details: z.record(z.unknown()).optional(),
+  details: z.record(z.string(), z.unknown()).optional(),
   started_at: z.string().datetime(),
   completed_at: z.string().datetime().optional(),
 });

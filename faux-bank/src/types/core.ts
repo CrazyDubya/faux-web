@@ -99,7 +99,7 @@ export const Account = z.object({
   daily_transfer_limit: z.number().int().nonnegative().default(1000000),
   interest_rate_bps: z.number().int().nonnegative().default(0),
   monthly_fee: z.number().int().nonnegative().default(0),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
   created_at: z.string().datetime(),
   updated_at: z.string().datetime(),
   closed_at: z.string().datetime().optional(),
@@ -163,7 +163,7 @@ export const Transaction = z.object({
   parent_transaction_id: z.string().uuid().optional(),
   agent_id: z.string().optional(),
   session_id: z.string().optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
   created_at: z.string().datetime(),
   posted_at: z.string().datetime().optional(),
   risk_score: z.number().min(0).max(1).default(0),
@@ -201,7 +201,7 @@ export const Authorization = z.object({
   order_reference: z.string().optional(),
   capture_mode: CaptureMode.default('MANUAL'),
   amount_captured: z.number().int().nonnegative().default(0),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
   created_at: z.string().datetime(),
   expires_at: z.string().datetime(),
   captured_at: z.string().datetime().optional(),
@@ -276,7 +276,7 @@ export const Agent = z.object({
   daily_amount_limit: z.number().int().positive().default(100000000),
   single_transaction_limit: z.number().int().positive().default(10000000),
   webhook_url: z.string().url().optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
   created_at: z.string().datetime(),
   expires_at: z.string().datetime().optional(),
   last_active_at: z.string().datetime().optional(),
@@ -320,7 +320,7 @@ export const Dispute = z.object({
   resolution: z.string().optional(),
   resolved_at: z.string().datetime().optional(),
   respond_by: z.string().datetime(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
   created_at: z.string().datetime(),
   updated_at: z.string().datetime(),
 });
@@ -359,7 +359,7 @@ export type ErrorCode = z.infer<typeof ErrorCode>;
 export const FauxBankError = z.object({
   code: ErrorCode,
   message: z.string(),
-  details: z.record(z.unknown()).optional(),
+  details: z.record(z.string(), z.unknown()).optional(),
   trace_id: z.string().optional(),
 });
 export type FauxBankError = z.infer<typeof FauxBankError>;
@@ -445,7 +445,7 @@ export type CreateAccountRequest = z.infer<typeof CreateAccountRequest>;
 // Update Account Request
 export const UpdateAccountRequest = z.object({
   name: z.string().optional(),
-  preferences: z.record(z.unknown()).optional(),
+  preferences: z.record(z.string(), z.unknown()).optional(),
 });
 export type UpdateAccountRequest = z.infer<typeof UpdateAccountRequest>;
 
@@ -481,7 +481,7 @@ export const CardAuthorizationRequest = z.object({
   merchant_category_code: z.string().max(8).optional(),
   international: z.boolean().optional(),
   channel: z.enum(['ONLINE', 'IN_PERSON', 'ATM']).optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 });
 export type CardAuthorizationRequest = z.infer<typeof CardAuthorizationRequest>;
 

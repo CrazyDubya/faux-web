@@ -63,21 +63,17 @@ export function signOut(notice = '') {
   setState({ token: null, notice })
 }
 
-/** Build an error message from the API's formats, naming the field at fault. */
+/** Build a readable message from an API error, naming the field where it helps. */
 function describe(body: unknown, fallback: string): { message: string; code: string } {
-  const { message, code, details, error } = (body ?? {}) as {
+  const { message, code, details } = (body ?? {}) as {
     message?: string
     code?: string
-    details?: Record<string, unknown>
-    error?: { issues?: { path: (string | number)[]; message: string }[] }
+    details?: { validation_errors?: Record<string, string[]> }
   }
-  if (error?.issues) {
-    const issues = error.issues.map((issue) =>
-      issue.path.length ? `${issue.path.join('.')}: ${issue.message}` : issue.message
-    )
-    return { message: issues.join('. '), code: 'FB-0000' }
-  }
-  const specifics = Object.values(details?.validation_errors ?? {}).flat()
+  const specifics = Object.entries(details?.validation_errors ?? {}).flatMap(([field, errors]) =>
+    // Schema messages such as "Invalid input" say nothing without the field.
+    errors.map((error) => (/^(Invalid|Too|Unrecognized)/.test(error) ? `${field}: ${error}` : error))
+  )
   return {
     message: specifics.length ? specifics.join('. ') : (message ?? fallback),
     code: code ?? 'FB-0000',
