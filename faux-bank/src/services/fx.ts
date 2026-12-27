@@ -18,6 +18,7 @@ import { BPS_PER_UNIT } from '../utils/money';
 import { generateFxQuoteId, generateUUID } from '../utils/ids';
 import { Errors } from '../utils/errors';
 import { getNow } from '../utils/clock';
+import { createCustomerService } from './customers';
 import { createLedgerService } from './ledger';
 import { FX_POSITION_ACCOUNTS } from './system-accounts';
 
@@ -151,6 +152,10 @@ export function createFxService(db: D1Database): FxService {
       if (quote.status !== 'ACTIVE') {
         throw Errors.validationError({ quote_id: [`Quote is ${quote.status}`] });
       }
+
+      const source = await ledger.getAccount(request.from_account_id);
+      if (!source) throw Errors.accountNotFound(request.from_account_id);
+      await createCustomerService(db).assertCanTransact(source.owner_id);
 
       const now = (await getNow(db)).toISOString();
       const sold = { value: quote.sell_amount, currency: quote.sell_currency };

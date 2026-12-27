@@ -7,6 +7,7 @@ import {
   TransactionType,
   formatAmount,
 } from '../types';
+import { createCustomerService } from '../services/customers';
 import { createLedgerService } from '../services/ledger';
 import { requireCapability, requireAccountAccess, validateTransactionAccess } from '../middleware/auth';
 import { SYSTEM_ACCOUNTS } from '../services/system-accounts';
@@ -95,6 +96,12 @@ transactions.post(
       assertAccountAccess(c, request.account_id);
 
       const isDeposit = request.type === 'DEPOSIT';
+      if (!isDeposit) {
+        const account = await createLedgerService(c.env.DB).getAccount(request.account_id);
+        if (!account) throw Errors.accountNotFound(request.account_id);
+        await createCustomerService(c.env.DB).assertCanTransact(account.owner_id);
+      }
+
       const transaction = await withMovementLimits(c, request.amount.value, () =>
         createLedgerService(c.env.DB).postTransaction({
           type: request.type,

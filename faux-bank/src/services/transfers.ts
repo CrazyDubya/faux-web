@@ -228,9 +228,11 @@ export function createTransferService(db: D1Database): TransferService {
       // An outbound credit debits the customer immediately and parks the funds
       // in settlement until they leave the bank. An inbound debit posts nothing
       // until it settles, because the money has not arrived yet.
-      let transactionId: string | undefined;
-      if (request.direction === 'CREDIT') {
-        const transaction = await ledger.postTransaction({
+      const transactionId = request.direction === 'CREDIT' ? generateUUID() : undefined;
+      const entries: PostTransactionRequest[] = [];
+      if (transactionId) {
+        entries.push({
+          id: transactionId,
           type: 'ACH_CREDIT',
           amount: request.amount,
           debit_account: request.account_id,
@@ -239,67 +241,66 @@ export function createTransferService(db: D1Database): TransferService {
           memo: request.company_entry_description ?? `ACH credit to ${request.counterparty.name}`,
           agent_id: agentId,
         });
-        transactionId = transaction.id;
       }
 
       const returnInfo = ACH_RETURN_CODES.R01;
       const returnDeadline = addBusinessDays(effectiveDate, returnInfo.return_window_days);
 
-      await db
-        .prepare(
-          `INSERT INTO ach_transfers (
-            id, account_id, direction, sec_code, settlement_speed, status,
-            amount, currency,
-            counterparty_name, counterparty_routing_number, counterparty_account_last4,
-            counterparty_account_type, counterparty_institution,
-            trace_number, batch_id, effective_date, return_deadline,
-            company_entry_description, addenda, transaction_id,
-            agent_id, idempotency_key, metadata, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .bind(
-          transferId,
-          request.account_id,
-          request.direction,
-          request.sec_code,
-          request.settlement_speed,
-          'PENDING',
-          request.amount.value,
-          request.amount.currency,
-          request.counterparty.name,
-          request.counterparty.routing_number,
-          request.counterparty.account_last4,
-          request.counterparty.account_type,
-          request.counterparty.institution_name ?? null,
-          traceNumber,
-          batchId,
-          effectiveDate,
-          returnDeadline,
-          request.company_entry_description ?? null,
-          request.addenda ?? null,
-          transactionId ?? null,
-          agentId ?? null,
-          request.idempotency_key ?? null,
-          request.metadata ? JSON.stringify(request.metadata) : null,
-          nowIso,
-          nowIso
-        )
-        .run();
-
-      await db
-        .prepare(
-          `UPDATE ach_batches SET
-            entry_count = entry_count + 1,
-            total_credits = total_credits + ?,
-            total_debits = total_debits + ?
-           WHERE id = ?`
-        )
-        .bind(
-          request.direction === 'CREDIT' ? request.amount.value : 0,
-          request.direction === 'DEBIT' ? request.amount.value : 0,
-          batchId
-        )
-        .run();
+      // The posting, the transfer and the batch totals land together.
+      await ledger.postBatch(entries, [
+        db
+          .prepare(
+            `INSERT INTO ach_transfers (
+              id, account_id, direction, sec_code, settlement_speed, status,
+              amount, currency,
+              counterparty_name, counterparty_routing_number, counterparty_account_last4,
+              counterparty_account_type, counterparty_institution,
+              trace_number, batch_id, effective_date, return_deadline,
+              company_entry_description, addenda, transaction_id,
+              agent_id, idempotency_key, metadata, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            transferId,
+            request.account_id,
+            request.direction,
+            request.sec_code,
+            request.settlement_speed,
+            'PENDING',
+            request.amount.value,
+            request.amount.currency,
+            request.counterparty.name,
+            request.counterparty.routing_number,
+            request.counterparty.account_last4,
+            request.counterparty.account_type,
+            request.counterparty.institution_name ?? null,
+            traceNumber,
+            batchId,
+            effectiveDate,
+            returnDeadline,
+            request.company_entry_description ?? null,
+            request.addenda ?? null,
+            transactionId ?? null,
+            agentId ?? null,
+            request.idempotency_key ?? null,
+            request.metadata ? JSON.stringify(request.metadata) : null,
+            nowIso,
+            nowIso
+          ),
+        db
+          .prepare(
+            `UPDATE ach_batches SET
+              entry_count = entry_count + 1,
+              total_credits = total_credits + ?,
+              total_debits = total_debits + ?
+             WHERE id = ?`
+          )
+          .bind(
+            request.direction === 'CREDIT' ? request.amount.value : 0,
+            request.direction === 'DEBIT' ? request.amount.value : 0,
+            batchId
+          ),
+      ]);
 
       const created = await this.getAchTransfer(transferId);
       if (!created) throw Errors.internalError('ACH transfer did not persist');
@@ -350,26 +351,24 @@ export function createTransferService(db: D1Database): TransferService {
 
       const now = (await getNow(db)).toISOString();
 
-      // Give back funds that were debited at origination.
+      // Give back funds that were debited at origination. The idempotency key
+      // makes a concurrent second cancellation fail outright.
+      const entries: PostTransactionRequest[] = [];
       if (transfer.direction === 'CREDIT' && transfer.transaction_id) {
-        await ledger.postTransaction({
+        entries.push({
           type: 'REVERSAL',
           amount: transfer.amount,
           debit_account: SYSTEM_ACCOUNTS.ACH_SETTLEMENT,
           credit_account: transfer.account_id,
           reference: `CANCEL-${transferId}`,
+          idempotency_key: `ACHCANCEL-${transferId}`,
           memo: 'ACH transfer canceled before submission',
           parent_transaction_id: transfer.transaction_id,
         });
       }
 
-      await db
-        .prepare(`UPDATE ach_transfers SET status = 'CANCELED', updated_at = ? WHERE id = ?`)
-        .bind(now, transferId)
-        .run();
-
-      if (transfer.batch_id) {
-        await db
+      await ledger.postBatch(entries, [
+        db
           .prepare(
             `UPDATE ach_batches SET
               entry_count = entry_count - 1,
@@ -380,10 +379,12 @@ export function createTransferService(db: D1Database): TransferService {
           .bind(
             transfer.direction === 'CREDIT' ? transfer.amount.value : 0,
             transfer.direction === 'DEBIT' ? transfer.amount.value : 0,
-            transfer.batch_id
-          )
-          .run();
-      }
+            transfer.batch_id ?? null
+          ),
+        db
+          .prepare(`UPDATE ach_transfers SET status = 'CANCELED', updated_at = ? WHERE id = ?`)
+          .bind(now, transferId),
+      ]);
 
       const canceled = await this.getAchTransfer(transferId);
       if (!canceled) throw Errors.transferNotFound(transferId);
@@ -423,8 +424,10 @@ export function createTransferService(db: D1Database): TransferService {
       // originator for the return. The bank must honour a return even when the
       // customer has since spent the money, so both may overdraw the account.
       const returnFee = await readFee('ach_return_fee', 1500);
+      const returnTransactionId = generateUUID();
       const returnEntries: PostTransactionRequest[] = [
         {
+          id: returnTransactionId,
           type: 'ACH_RETURN',
           amount: transfer.amount,
           debit_account:
@@ -451,25 +454,25 @@ export function createTransferService(db: D1Database): TransferService {
           allow_overdraft: true,
         });
       }
-      const [returnTransaction] = await ledger.postBatch(returnEntries);
 
       const nowIso = now.toISOString();
-      await db
-        .prepare(
-          `UPDATE ach_transfers SET
-            status = 'RETURNED', return_code = ?, return_reason = ?,
-            returned_at = ?, return_transaction_id = ?, updated_at = ?
-           WHERE id = ?`
-        )
-        .bind(
-          request.return_code,
-          request.reason ?? codeInfo.description,
-          nowIso,
-          returnTransaction.id,
-          nowIso,
-          transferId
-        )
-        .run();
+      await ledger.postBatch(returnEntries, [
+        db
+          .prepare(
+            `UPDATE ach_transfers SET
+              status = 'RETURNED', return_code = ?, return_reason = ?,
+              returned_at = ?, return_transaction_id = ?, updated_at = ?
+             WHERE id = ?`
+          )
+          .bind(
+            request.return_code,
+            request.reason ?? codeInfo.description,
+            nowIso,
+            returnTransactionId,
+            nowIso,
+            transferId
+          ),
+      ]);
 
       const returned = await this.getAchTransfer(transferId);
       if (!returned) throw Errors.transferNotFound(transferId);
@@ -579,6 +582,10 @@ export function createTransferService(db: D1Database): TransferService {
                 .run();
               continue;
             }
+
+            // A database fault is not the entry's doing: stop here, leaving the
+            // batch submitted so the next run picks up where this one ended.
+            if (!(error instanceof FauxBankAPIError)) throw error;
 
             // A settlement that cannot post — an account closed since
             // origination, for instance — fails the single entry and leaves
@@ -897,25 +904,29 @@ export function createTransferService(db: D1Database): TransferService {
       // A recall is a request the beneficiary bank may refuse. This simulation
       // treats it as honoured and returns the principal — but not the fee,
       // which the originating bank keeps for work already performed.
-      await ledger.postTransaction({
-        type: 'WIRE_RETURN',
-        amount: wire.amount,
-        debit_account: SYSTEM_ACCOUNTS.EXTERNAL,
-        credit_account: wire.account_id,
-        reference: `RECALL-${wireId}`,
-        idempotency_key: `RECALL-${wireId}`,
-        memo: `Wire recall: ${request.reason}`,
-        parent_transaction_id: wire.transaction_id,
-        agent_id: agentId,
-      });
-
       const now = (await getNow(db)).toISOString();
-      await db
-        .prepare(
-          `UPDATE wire_transfers SET status = 'RECALLED', rejection_reason = ?, updated_at = ? WHERE id = ?`
-        )
-        .bind(request.reason, now, wireId)
-        .run();
+      await ledger.postBatch(
+        [
+          {
+            type: 'WIRE_RETURN',
+            amount: wire.amount,
+            debit_account: SYSTEM_ACCOUNTS.EXTERNAL,
+            credit_account: wire.account_id,
+            reference: `RECALL-${wireId}`,
+            idempotency_key: `RECALL-${wireId}`,
+            memo: `Wire recall: ${request.reason}`,
+            parent_transaction_id: wire.transaction_id,
+            agent_id: agentId,
+          },
+        ],
+        [
+          db
+            .prepare(
+              `UPDATE wire_transfers SET status = 'RECALLED', rejection_reason = ?, updated_at = ? WHERE id = ?`
+            )
+            .bind(request.reason, now, wireId),
+        ]
+      );
 
       const recalled = await this.getWireTransfer(wireId);
       if (!recalled) throw Errors.transferNotFound(wireId);

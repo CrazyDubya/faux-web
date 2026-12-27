@@ -127,7 +127,7 @@ export const MERCHANT_PER_TRANSACTION_FEE = 30; // F$0.30
 
 export const RunJobRequest = z.object({
   job_name: ScheduledJobName,
-  /** Business date to run for; defaults to the current simulated date. */
+  /** Business date to run for; defaults to the last day that has ended. */
   business_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   /** Re-run even if the job already completed for this date. */
   force: z.boolean().default(false),

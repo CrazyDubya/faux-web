@@ -355,12 +355,12 @@ export function createCardService(db: D1Database): CardService {
         });
       }
 
+      // A physical card blocked before activation still has to be activated.
+      const status: CardStatus = card.activated_at ? 'ACTIVE' : 'ISSUED';
       const now = (await getNow(db)).toISOString();
       await db
-        .prepare(
-          `UPDATE cards SET status = 'ACTIVE', block_reason = NULL, updated_at = ? WHERE id = ?`
-        )
-        .bind(now, cardId)
+        .prepare(`UPDATE cards SET status = ?, block_reason = NULL, updated_at = ? WHERE id = ?`)
+        .bind(status, now, cardId)
         .run();
 
       await logCardEvent(db, cardId, 'UNSUSPENDED', null, agentId);

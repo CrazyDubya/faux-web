@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('cloudflare:workers', () => ({ DurableObject: class {} }));
 
 import worker from '../../index';
+import { createTransferService } from '../../services/transfers';
 import { createBank } from '../helpers/bank';
 
 const usd = (value: number) => ({ value, currency: 'FXUSD' });
@@ -121,6 +122,28 @@ describe('cards', () => {
     expect((await bank.call('GET', `/cards/${card.id}`)).status).toBe('CLOSED');
   });
 
+  it('does not activate a card by blocking and unblocking it', async () => {
+    const { account } = await setup();
+    const { card } = await bank.call('POST', '/cards', { account_id: account, product: 'DEBIT', form_factor: 'PHYSICAL', cardholder_name: 'A Q' }, 201);
+    await bank.call('POST', `/cards/${card.id}/block`, { reason: 'LOST' });
+    expect((await bank.call('POST', `/cards/${card.id}/unblock`)).status).toBe('ISSUED');
+  });
+
+  it('refuses a merchant in another currency, and collects fees in the merchant currency', async () => {
+    const { owner, merchant } = await setup();
+    const euros = await bank.account(owner, 'CH', 0, { currency: 'FXEUR', initial_deposit: { value: 100_000, currency: 'FXEUR' } });
+    const euroMerchant = await bank.account(owner, 'MC', 0, { currency: 'FXEUR' });
+    const { card } = await bank.call('POST', '/cards', { account_id: euros, product: 'DEBIT', cardholder_name: 'A Q' }, 201);
+    const authorize = (merchant_account: string, status: number) =>
+      bank.call('POST', '/commercial/merchant/authorize', { merchant_account, card_token: card.token, amount: { value: 10_000, currency: 'FXEUR' } }, status);
+
+    expect((await authorize(merchant, 400)).code).toBe('FB-3005');
+    const auth = await authorize(euroMerchant, 200);
+    await bank.call('POST', '/commercial/merchant/capture', { authorization_id: auth.authorization_id });
+    await bank.advance(1, true);
+    expect((await bank.balance(euroMerchant)).ledger).toBe(10_000 - 290 - 30);
+  });
+
   it('charges interest on a revolving credit balance', async () => {
     const { owner, merchant } = await setup();
     const credit = await bank.account(owner, 'CC');
@@ -198,6 +221,33 @@ describe('ACH', () => {
     const late = await bank.call('POST', `/transfers/ach/${debit.id}/return`, { return_code: 'R01' }, 422);
     expect(late.code).toBe('FB-7007');
     await bank.call('POST', `/transfers/ach/${debit.id}/return`, { return_code: 'R10' });
+  });
+
+  it('refunds a credit once when it is canceled twice at the same moment', async () => {
+    const { account, send } = await setup();
+    const credit = await send('CREDIT', 30_000);
+    const service = createTransferService(bank.db);
+    const results = await Promise.allSettled([service.cancelAchTransfer(credit.id), service.cancelAchTransfer(credit.id)]);
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect((await bank.balance(account)).ledger).toBe(100_000);
+  });
+
+  it('leaves no debit behind when the transfer record cannot be written', async () => {
+    const { account, send } = await setup();
+    await bank.db.prepare(`CREATE TRIGGER broken BEFORE INSERT ON ach_transfers BEGIN SELECT RAISE(ABORT, 'disk'); END`).run();
+    await send('CREDIT', 30_000, 500);
+    expect((await bank.balance(account)).ledger).toBe(100_000);
+  });
+
+  it('retries settlement after a database error instead of failing the entry', async () => {
+    const { send } = await setup();
+    const credit = await send('CREDIT', 30_000);
+    await bank.db.prepare(`CREATE TRIGGER broken BEFORE INSERT ON transactions WHEN NEW.type = 'SETTLEMENT' BEGIN SELECT RAISE(ABORT, 'busy'); END`).run();
+    await bank.advance(2, true);
+    expect((await bank.call('GET', `/transfers/ach/${credit.id}`)).status).toBe('SUBMITTED');
+    await bank.db.prepare(`DROP TRIGGER broken`).run();
+    await bank.call('POST', '/operations/end-of-day', { business_date: '2026-06-02' });
+    expect((await bank.call('GET', `/transfers/ach/${credit.id}`)).status).toBe('SETTLED');
   });
 
   it('refunds a canceled credit and refuses bad input', async () => {
@@ -333,6 +383,32 @@ describe('loans', () => {
   });
 });
 
+describe('loan cycle', () => {
+  it('keeps servicing other loans when one cannot be charged off', async () => {
+    const customer = await bank.customer();
+    const borrow = () =>
+      bank.call('POST', '/loans', { customer_id: customer, product: 'PERSONAL', principal: usd(100_000), interest_rate_bps: 1200, term_months: 12 }, 201);
+    const loans = [await borrow(), await borrow(), await borrow()];
+    await bank.call('POST', `/accounts/${loans[0].account_id}/freeze`, { reason: 'COMPLIANCE_HOLD' });
+    for (let i = 0; i < 7; i++) await bank.advance(31, true);
+    const statuses = await Promise.all(loans.map(async (loan) => (await bank.call('GET', `/loans/${loan.id}`)).status));
+    expect(statuses).toEqual(['DEFAULT', 'CHARGED_OFF', 'CHARGED_OFF']);
+  });
+});
+
+describe('sanctioned customers', () => {
+  it('cannot take money out as cash or by conversion', async () => {
+    const customer = await bank.customer();
+    const dollars = await bank.account(customer, 'SV', 100_000);
+    const euros = await bank.account(customer, 'SV', 0, { currency: 'FXEUR' });
+    const quote = await bank.call('POST', '/fx/quotes', { sell_currency: 'FXUSD', buy_currency: 'FXEUR', sell_amount: 1_000 }, 201);
+    await bank.call('POST', `/customers/${customer}/risk-rating`, { risk_rating: 'PROHIBITED', reason: 'Listed' });
+    await bank.call('POST', '/transactions/cash', { account_id: dollars, type: 'WITHDRAWAL', amount: usd(1_000) }, 403);
+    await bank.call('POST', '/fx/conversions', { quote_id: quote.id, from_account_id: dollars, to_account_id: euros }, 403);
+    expect((await bank.balance(dollars)).ledger).toBe(100_000);
+  });
+});
+
 describe('foreign exchange', () => {
   it('converts at the quoted rate, once, and cannot create money by round trip', async () => {
     const customer = await bank.customer();
@@ -427,8 +503,15 @@ describe('end-of-day cycle', () => {
     expect(runs).toHaveLength(11); // Sunday, but also a month end
   });
 
-  it('refuses to run a job for a day that has not happened', async () => {
-    await bank.call('POST', '/operations/jobs', { job_name: 'ACCRUE_INTEREST', business_date: '2026-06-02' }, 400);
+  it('refuses to close out a day that has not ended', async () => {
+    const account = await bank.account(await bank.customer(), 'SV', 1_000);
+    for (const business_date of ['2026-06-01', '2026-06-02']) {
+      await bank.call('POST', '/operations/jobs', { job_name: 'ACCRUE_INTEREST', business_date }, 400);
+      await bank.call('POST', '/operations/end-of-day', { business_date }, 400);
+      await bank.call('POST', '/operations/statements', { account_id: account, period_start: '2026-06-01', period_end: business_date }, 400);
+    }
+    const run = await bank.call('POST', '/operations/jobs', { job_name: 'ACCRUE_INTEREST' }, 201);
+    expect(run.business_date).toBe('2026-05-31');
   });
 });
 

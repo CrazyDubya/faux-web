@@ -79,6 +79,8 @@ export interface CycleResult {
   late_fees_assessed: number;
   late_fee_total: number;
   charged_off: number;
+  /** One message per loan that could not be advanced. */
+  errors: string[];
 }
 
 export interface LoanService {
@@ -861,6 +863,7 @@ export function createLoanService(db: D1Database): LoanService {
       let feesAssessed = 0;
       let feeTotal = 0;
       let chargedOff = 0;
+      const errors: string[] = [];
       const now = (await getNow(db)).toISOString();
 
       for (const row of result.results || []) {
@@ -881,7 +884,7 @@ export function createLoanService(db: D1Database): LoanService {
 
         // Consumer loans are written off once they reach the charge-off point.
         if (daysPastDue >= CHARGE_OFF_DAYS_PAST_DUE && currentPrincipal > 0) {
-          await ledger.postBatch(
+          const chargeOff = ledger.postBatch(
             [
               {
                 type: 'CHARGE_OFF',
@@ -905,8 +908,15 @@ export function createLoanService(db: D1Database): LoanService {
             ]
           );
 
-          chargedOff++;
-          advanced++;
+          // One loan that cannot be written off, such as a frozen one, must not
+          // hold up the rest. It stays in default and is retried.
+          try {
+            await chargeOff;
+            chargedOff++;
+            advanced++;
+          } catch (error) {
+            errors.push(`${loanId}: ${error instanceof Error ? error.message : String(error)}`);
+          }
           continue;
         }
 
@@ -939,6 +949,7 @@ export function createLoanService(db: D1Database): LoanService {
         late_fees_assessed: feesAssessed,
         late_fee_total: feeTotal,
         charged_off: chargedOff,
+        errors,
       };
     },
   };

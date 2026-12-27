@@ -118,6 +118,11 @@ export function createMerchantService(db: D1Database): MerchantService {
         });
       }
 
+      // Captures credit the merchant directly, so there is no conversion step
+      if (request.amount.currency !== merchantAccount.currency) {
+        throw Errors.currencyMismatch(merchantAccount.currency, request.amount.currency);
+      }
+
       // Look up customer account from card token
       const resolved = await resolveCardToken(db, request.card_token);
       const customerAccountId = resolved?.accountId;

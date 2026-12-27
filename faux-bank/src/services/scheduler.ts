@@ -332,7 +332,8 @@ export function createSchedulerService(db: D1Database): SchedulerService {
               type: 'FEE',
               amount: { value: fees, currency },
               debit_account: merchantId,
-              credit_account: SYSTEM_ACCOUNTS.FEE_INCOME,
+              credit_account:
+                currency === 'FXUSD' ? SYSTEM_ACCOUNTS.FEE_INCOME : FX_POSITION_ACCOUNTS[currency],
               reference: settlementId,
               memo: `Card processing fees ${businessDate}`,
               effective_at: timestamp,
@@ -382,6 +383,8 @@ export function createSchedulerService(db: D1Database): SchedulerService {
         const result = await loans.advanceCycle(businessDate);
         return {
           processed: result.loans_advanced,
+          failed: result.errors.length,
+          errors: result.errors,
           amount: result.late_fee_total,
           details: { ...result },
         };
@@ -404,9 +407,10 @@ export function createSchedulerService(db: D1Database): SchedulerService {
     async runJob(jobName: ScheduledJobName, businessDate?: string, force: boolean = false) {
       const now = await getNow(db);
       const today = toBusinessDate(now.toISOString());
-      const date = businessDate ?? today;
-      if (date > today) {
-        throw Errors.validationError({ business_date: ['Cannot run a job for a future date'] });
+      const date = businessDate ?? addDays(today, -1);
+      // Closing a day early would miss whatever still happens in it.
+      if (date >= today) {
+        throw Errors.validationError({ business_date: ['That day has not ended yet'] });
       }
 
       const completed = await db

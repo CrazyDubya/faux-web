@@ -55,6 +55,9 @@ wrangler d1 create fauxbank-db --local
 npm run db:migrate
 ```
 
+The schema is a single migration. A local database created before it was squashed
+must be reset first: `rm -rf .wrangler/state`, then migrate again.
+
 ### Development
 
 ```bash

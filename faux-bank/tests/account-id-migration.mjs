@@ -30,7 +30,6 @@ try{
  writeFileSync(sql,valid.concat(invalid).map(id=>`INSERT OR IGNORE INTO accounts(id,type,segment,owner_id) VALUES(${quote(id)},'CH','RETL','SYSTEM');`).join('\n')+'\nSELECT id FROM accounts ORDER BY id;');
  const rows=JSON.parse(run(['d1','execute','fauxbank-db','--local','--persist-to',state,'--file',sql,'--json']));
  const selected=rows.flatMap(row=>row.results??[]).filter(row=>'id'in row).map(row=>row.id).sort();
- // 0002 corrects the check letters of three original seeds and adds the general ledger accounts.
  const seeds=[
   'CH-COMM-SEEDBANK-AA','CH-COMM-FEEINCOM-RC','CH-COMM-INTEREST-CO','CH-COMM-EXTERNAL-KS',
   'OP-COMM-ACHSETTL-ZG','OP-COMM-LOANPRIN-KS','OP-COMM-LOANINTR-CO','OP-COMM-ESCROWPL-WY','OP-COMM-CHARGEOF-GQ',

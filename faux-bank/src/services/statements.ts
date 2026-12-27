@@ -25,7 +25,7 @@ export function createStatementService(db: D1Database): StatementService {
         throw Errors.validationError({ period_end: ['Period must end on or after its start'] });
       }
       const now = await getNow(db);
-      if (periodEnd > now.toISOString().slice(0, 10)) {
+      if (periodEnd >= now.toISOString().slice(0, 10)) {
         throw Errors.validationError({ period_end: ['Period has not ended yet'] });
       }
 
