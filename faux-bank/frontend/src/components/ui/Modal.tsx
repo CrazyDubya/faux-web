@@ -93,6 +93,7 @@ function Modal({
                 variant="ghost"
                 size="icon"
                 onClick={onClose}
+                aria-label="Close"
                 className="h-8 w-8 -mr-2 -mt-2"
               >
                 <X className="h-4 w-4" />
@@ -102,7 +103,7 @@ function Modal({
         )}
 
         {/* Body */}
-        <div className="p-6">{children}</div>
+        <div className="max-h-[80vh] overflow-y-auto p-6">{children}</div>
       </div>
     </div>,
     document.body

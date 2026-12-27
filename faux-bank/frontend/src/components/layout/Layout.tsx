@@ -1,9 +1,11 @@
+import { useState } from 'react'
 import { Outlet, useLocation } from 'react-router-dom'
 import { Sidebar } from './Sidebar'
 import { Header } from './Header'
 
 const pageTitles: Record<string, { title: string; subtitle?: string }> = {
   '/': { title: 'Dashboard', subtitle: 'System overview and key metrics' },
+  '/customers': { title: 'Customers', subtitle: 'Onboarding and identity' },
   '/accounts': { title: 'Accounts', subtitle: 'Manage customer accounts' },
   '/transactions': { title: 'Transactions', subtitle: 'View and manage transactions' },
   '/merchant': { title: 'Merchant Operations', subtitle: 'Payment processing and authorizations' },
@@ -15,6 +17,8 @@ const pageTitles: Record<string, { title: string; subtitle?: string }> = {
 
 export function Layout() {
   const location = useLocation()
+  // Start narrow where a full sidebar would crowd out the page
+  const [collapsed, setCollapsed] = useState(() => window.innerWidth < 1024)
 
   // Get the base path for matching
   const basePath = '/' + (location.pathname.split('/')[1] || '')
@@ -22,8 +26,8 @@ export function Layout() {
 
   return (
     <div className="min-h-screen bg-slate-50">
-      <Sidebar />
-      <div className="pl-64 transition-all duration-300">
+      <Sidebar collapsed={collapsed} onToggle={() => setCollapsed(!collapsed)} />
+      <div className={`transition-all duration-300 ${collapsed ? 'pl-16' : 'pl-64'}`}>
         <Header title={pageInfo.title} subtitle={pageInfo.subtitle} />
         <main className="p-6">
           <Outlet />

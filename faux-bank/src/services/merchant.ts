@@ -8,6 +8,7 @@ import {
   RefundRequest,
   Amount,
   Transaction,
+  formatAmount,
 } from '../types';
 import { generateAuthorizationId, generateUUID } from '../utils/ids';
 import { Errors } from '../utils/errors';
@@ -492,7 +493,7 @@ export function createMerchantService(db: D1Database): MerchantService {
 
       if (remaining <= 0 || refundAmount > remaining) {
         throw Errors.validationError({
-          amount: [`Refund exceeds the ${remaining} not yet refunded or charged back`],
+          amount: [`Refund exceeds the ${formatAmount({ value: remaining, currency: originalTransaction.amount.currency }).display} not yet refunded or charged back`],
         });
       }
 
@@ -613,7 +614,7 @@ export function createMerchantService(db: D1Database): MerchantService {
       const chargebackAmount = amount?.value || transaction.amount.value;
       if (chargebackAmount > remaining) {
         throw Errors.validationError({
-          amount: [`Chargeback exceeds the ${remaining} not yet refunded or charged back`],
+          amount: [`Chargeback exceeds the ${formatAmount({ value: remaining, currency: transaction.amount.currency }).display} not yet refunded or charged back`],
         });
       }
       const chargebackId = generateAuthorizationId().replace('AUTH', 'CHB');
