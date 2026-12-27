@@ -11,6 +11,8 @@ import { generateAccountId, isValidAccountId, isValidTypeSegmentCombination } fr
 import { Errors } from '../utils/errors';
 import { getNow } from '../utils/clock';
 import { createLedgerService } from './ledger';
+import { AccountScope } from './account-scope';
+import { applyCursor, encodeCursor } from '../utils/cursor';
 import { FX_POSITION_ACCOUNTS, SYSTEM_ACCOUNTS } from './system-accounts';
 
 /**
@@ -27,6 +29,23 @@ export interface AccountService {
   unfreezeAccount(accountId: string): Promise<void>;
   closeAccount(accountId: string): Promise<void>;
   listAccountsByOwner(ownerId: string): Promise<Account[]>;
+  /** Customer accounts, newest first. The bank's own accounts are left out. */
+  listAccounts(options: ListAccountsOptions): Promise<{
+    accounts: (Account & { owner_name: string })[];
+    total: number;
+    next_cursor?: string;
+  }>;
+}
+
+export interface ListAccountsOptions {
+  scope: AccountScope;
+  /** Text found in the account ID, its name, or its owner's name or ID. */
+  q?: string;
+  type?: AccountTypeCode;
+  status?: AccountStatus;
+  owner_id?: string;
+  limit?: number;
+  cursor?: string;
 }
 
 export function createAccountService(db: D1Database): AccountService {
@@ -251,6 +270,44 @@ export function createAccountService(db: D1Database): AccountService {
         )
         .bind('CLOSED', now, now, accountId)
         .run();
+    },
+
+    async listAccounts(options: ListAccountsOptions) {
+      const limit = Math.min(options.limit ?? 50, 200);
+      const from = `(SELECT a.*, c.name AS owner_name FROM accounts a
+                     JOIN customers c ON c.id = a.owner_id WHERE c.type != 'SYSTEM')`;
+      let where = `WHERE ${options.scope.on('id')}`;
+      const params: unknown[] = [...options.scope.params()];
+      for (const column of ['type', 'status', 'owner_id'] as const) {
+        if (options[column]) {
+          where += ` AND ${column} = ?`;
+          params.push(options[column]);
+        }
+      }
+      if (options.q) {
+        where += ` AND instr(lower(id || ' ' || COALESCE(name, '') || ' ' || owner_name || ' ' || owner_id), lower(?))`;
+        params.push(options.q);
+      }
+
+      const count = await db.prepare(`SELECT COUNT(*) AS n FROM ${from} ${where}`).bind(...params).first();
+      let query = `SELECT * FROM ${from} ${where}`;
+      if (options.cursor) query = applyCursor(query, params, options.cursor);
+      const result = await db
+        .prepare(`${query} ORDER BY created_at DESC, id DESC LIMIT ?`)
+        .bind(...params, limit + 1)
+        .all();
+
+      const accounts = (result.results || []).map((row) => ({
+        ...mapRowToAccount(row),
+        owner_name: row.owner_name as string,
+      }));
+      const more = accounts.length > limit;
+      if (more) accounts.pop();
+      return {
+        accounts,
+        total: count!.n as number,
+        next_cursor: more ? encodeCursor(accounts[accounts.length - 1]) : undefined,
+      };
     },
 
     async listAccountsByOwner(ownerId: string): Promise<Account[]> {

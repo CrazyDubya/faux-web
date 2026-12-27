@@ -45,6 +45,8 @@ export interface BeneficialOwnershipCheck {
 }
 
 export interface ListCustomersOptions {
+  /** Text found in the name, email or ID. */
+  q?: string;
   type?: CustomerType;
   status?: CustomerStatus;
   risk_rating?: RiskRating;
@@ -192,6 +194,10 @@ export function createCustomerService(db: D1Database): CustomerService {
       let query = `SELECT * FROM customers WHERE 1 = 1`;
       const params: unknown[] = [];
 
+      if (options.q) {
+        query += ` AND instr(lower(id || ' ' || name || ' ' || COALESCE(email, '')), lower(?))`;
+        params.push(options.q);
+      }
       if (options.type) {
         query += ` AND type = ?`;
         params.push(options.type);

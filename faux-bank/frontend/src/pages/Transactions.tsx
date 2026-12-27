@@ -1,422 +1,142 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import {
-  Plus, Search, Filter, ArrowUpRight, ArrowDownRight,
-  RefreshCw, Download, Calendar, ArrowLeftRight
-} from 'lucide-react'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/Card'
-import { Button } from '@/components/ui/Button'
-import { Input } from '@/components/ui/Input'
-import { Select } from '@/components/ui/Select'
-import { Badge } from '@/components/ui/Badge'
-import { Modal } from '@/components/ui/Modal'
-import { Table, TableHeader, TableBody, TableHead, TableRow, TableCell } from '@/components/ui/Table'
+import { ArrowLeftRight, Download, ListFilter, Plus, TrendingUp } from 'lucide-react'
+import { api } from '@/api/client'
 import { PageHeader } from '@/components/layout/Header'
-import { formatCurrency, formatAccountId, formatDateTime } from '@/lib/utils'
-import type { Transaction, TransactionType, TransactionStatus } from '@/types'
+import {
+  Badge, Button, Filters, FormModal, Input, Listing, Pager, SearchInput, Select, StatTile, StatusBadge, TableCell, TableRow,
+} from '@/components/ui'
+import { useDebounced, usePagedQuery, useQuery } from '@/hooks/useQuery'
+import { CURRENCY_OPTIONS } from '@/lib/accounts'
+import { downloadCsv, formatAmount, formatCents, formatDateTime, humanize, toCents } from '@/lib/utils'
+import type { Page, Summary, Transaction } from '@/types'
 
-// Mock data
-const mockTransactions: Transaction[] = [
-  {
-    transaction_id: 'TXN-2024122100001',
-    transaction_type: 'DEPOSIT',
-    debit_account: 'EXTERNAL',
-    credit_account: 'CH00123456789012',
-    amount: 500000,
-    currency: 'FXUSD',
-    status: 'POSTED',
-    description: 'Direct deposit - Payroll',
-    created_at: '2024-12-21T09:00:00Z',
-    posted_at: '2024-12-21T09:00:00Z',
-    metadata: {},
-  },
-  {
-    transaction_id: 'TXN-2024122100002',
-    transaction_type: 'TRANSFER',
-    debit_account: 'CH00123456789012',
-    credit_account: 'SV00234567890123',
-    amount: 100000,
-    currency: 'FXUSD',
-    status: 'POSTED',
-    description: 'Monthly savings transfer',
-    created_at: '2024-12-21T08:30:00Z',
-    posted_at: '2024-12-21T08:30:00Z',
-    metadata: {},
-  },
-  {
-    transaction_id: 'TXN-2024122100003',
-    transaction_type: 'PAYMENT',
-    debit_account: 'CH00345678901234',
-    credit_account: 'MC00456789012345',
-    amount: 12500,
-    currency: 'FXUSD',
-    status: 'POSTED',
-    description: 'Grocery Store Purchase',
-    created_at: '2024-12-21T07:45:00Z',
-    posted_at: '2024-12-21T07:45:00Z',
-    metadata: {},
-  },
-  {
-    transaction_id: 'TXN-2024122100004',
-    transaction_type: 'AUTHORIZATION',
-    debit_account: 'CC00567890123456',
-    credit_account: 'MC00789012345678',
-    amount: 45000,
-    currency: 'FXUSD',
-    status: 'PENDING',
-    description: 'Online Shopping - Electronics',
-    created_at: '2024-12-21T06:30:00Z',
-    metadata: {},
-  },
-  {
-    transaction_id: 'TXN-2024122100005',
-    transaction_type: 'REFUND',
-    debit_account: 'MC00456789012345',
-    credit_account: 'CH00123456789012',
-    amount: 7500,
-    currency: 'FXUSD',
-    status: 'POSTED',
-    description: 'Refund - Order #12345',
-    created_at: '2024-12-20T16:00:00Z',
-    posted_at: '2024-12-20T16:15:00Z',
-    metadata: {},
-  },
-  {
-    transaction_id: 'TXN-2024122100006',
-    transaction_type: 'FEE',
-    debit_account: 'CH00234567890123',
-    credit_account: 'SYSTEM',
-    amount: 500,
-    currency: 'FXUSD',
-    status: 'POSTED',
-    description: 'Monthly maintenance fee',
-    created_at: '2024-12-20T00:00:00Z',
-    posted_at: '2024-12-20T00:00:00Z',
-    metadata: {},
-  },
-  {
-    transaction_id: 'TXN-2024122100007',
-    transaction_type: 'INTEREST',
-    debit_account: 'SYSTEM',
-    credit_account: 'SV00345678901234',
-    amount: 2350,
-    currency: 'FXUSD',
-    status: 'POSTED',
-    description: 'Monthly interest credit',
-    created_at: '2024-12-20T00:00:00Z',
-    posted_at: '2024-12-20T00:00:00Z',
-    metadata: {},
-  },
-  {
-    transaction_id: 'TXN-2024122100008',
-    transaction_type: 'CHARGEBACK',
-    debit_account: 'MC00456789012345',
-    credit_account: 'CC00678901234567',
-    amount: 15000,
-    currency: 'FXUSD',
-    status: 'POSTED',
-    description: 'Dispute resolved - Chargeback',
-    created_at: '2024-12-19T14:30:00Z',
-    posted_at: '2024-12-19T15:00:00Z',
-    metadata: {},
-  },
+const TYPES = [
+  'DEPOSIT', 'WITHDRAWAL', 'TRANSFER', 'PAYMENT', 'FEE', 'INTEREST', 'ADJUSTMENT', 'CAPTURE', 'REFUND', 'CHARGEBACK',
+  'REVERSAL', 'ACH_CREDIT', 'ACH_DEBIT', 'ACH_RETURN', 'WIRE_OUT', 'WIRE_RETURN', 'LOAN_DISBURSEMENT', 'LOAN_PAYMENT',
+  'ESCROW', 'CHARGE_OFF', 'FX_CONVERSION', 'SETTLEMENT',
 ]
 
-const transactionTypeOptions = [
-  { value: '', label: 'All Types' },
-  { value: 'DEPOSIT', label: 'Deposit' },
-  { value: 'WITHDRAWAL', label: 'Withdrawal' },
-  { value: 'TRANSFER', label: 'Transfer' },
-  { value: 'PAYMENT', label: 'Payment' },
-  { value: 'FEE', label: 'Fee' },
-  { value: 'INTEREST', label: 'Interest' },
-  { value: 'AUTHORIZATION', label: 'Authorization' },
-  { value: 'CAPTURE', label: 'Capture' },
-  { value: 'REFUND', label: 'Refund' },
-  { value: 'CHARGEBACK', label: 'Chargeback' },
-]
+/** The bank's own ledger accounts have no page of their own. */
+const isBankAccount = (id: string) =>
+  id.startsWith('OP-') || /^CH-COMM-(SEEDBANK|FEEINCOM|INTEREST|EXTERNAL)-/.test(id)
 
-const statusOptions = [
-  { value: '', label: 'All Statuses' },
-  { value: 'PENDING', label: 'Pending' },
-  { value: 'POSTED', label: 'Posted' },
-  { value: 'FAILED', label: 'Failed' },
-  { value: 'REVERSED', label: 'Reversed' },
-]
-
-function TransactionTypeBadge({ type }: { type: TransactionType }) {
-  const colors: Record<string, 'purple' | 'success' | 'warning' | 'error' | 'info' | 'default'> = {
-    DEPOSIT: 'success',
-    WITHDRAWAL: 'default',
-    TRANSFER: 'purple',
-    PAYMENT: 'default',
-    FEE: 'warning',
-    INTEREST: 'success',
-    AUTHORIZATION: 'info',
-    CAPTURE: 'info',
-    REFUND: 'purple',
-    CHARGEBACK: 'error',
-    REVERSAL: 'warning',
-    ADJUSTMENT: 'default',
-  }
-  return <Badge variant={colors[type] || 'default'}>{type}</Badge>
-}
-
-function StatusBadge({ status }: { status: TransactionStatus }) {
-  const variants: Record<TransactionStatus, 'success' | 'warning' | 'error' | 'default'> = {
-    POSTED: 'success',
-    PENDING: 'warning',
-    FAILED: 'error',
-    REVERSED: 'default',
-  }
-  return <Badge variant={variants[status]}>{status}</Badge>
+function AccountLink({ id }: { id: string }) {
+  if (isBankAccount(id)) return <span className="whitespace-nowrap font-mono text-xs text-slate-500">{id}</span>
+  return <Link to={`/accounts/${id}`} className="whitespace-nowrap font-mono text-xs text-purple-700 hover:underline">{id}</Link>
 }
 
 export function Transactions() {
-  const [transactions] = useState(mockTransactions)
-  const [searchQuery, setSearchQuery] = useState('')
-  const [typeFilter, setTypeFilter] = useState('')
-  const [statusFilter, setStatusFilter] = useState('')
-  const [showCreateModal, setShowCreateModal] = useState(false)
-
-  const filteredTransactions = transactions.filter((txn) => {
-    const matchesSearch =
-      txn.transaction_id.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      txn.description.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      txn.debit_account.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      txn.credit_account.toLowerCase().includes(searchQuery.toLowerCase())
-    const matchesType = !typeFilter || txn.transaction_type === typeFilter
-    const matchesStatus = !statusFilter || txn.status === statusFilter
-    return matchesSearch && matchesType && matchesStatus
-  })
-
-  // Calculate summary stats
-  const todayTransactions = filteredTransactions.filter(
-    (t) => new Date(t.created_at).toDateString() === new Date().toDateString()
+  const [search, setSearch] = useState('')
+  const [type, setType] = useState('')
+  const [from, setFrom] = useState('')
+  const [to, setTo] = useState('')
+  const [creating, setCreating] = useState(false)
+  const { data: summary } = useQuery<Summary>('/operations/summary')
+  const { data, loading, error, page, onNext, onPrevious } = usePagedQuery<Page & { transactions: Transaction[] }>(
+    '/transactions',
+    {
+      q: useDebounced(search),
+      type,
+      from: from && `${from}T00:00:00.000Z`,
+      to: to && `${to}T23:59:59.999Z`,
+    }
   )
-  const totalVolume = filteredTransactions.reduce((sum, t) => sum + t.amount, 0)
-  const pendingCount = filteredTransactions.filter((t) => t.status === 'PENDING').length
+  const transactions = data?.transactions ?? []
+
+  const exportPage = () =>
+    downloadCsv(`transactions-page-${page}.csv`, [
+      ['ID', 'Date (UTC)', 'Type', 'Status', 'From', 'To', 'Amount', 'Currency', 'Memo'],
+      ...transactions.map((t) => [
+        t.id, t.created_at, t.type, t.status, t.debit_account, t.credit_account,
+        (t.amount.value / 100).toFixed(2), t.amount.currency, t.memo ?? '',
+      ]),
+    ])
 
   return (
     <div className="space-y-6 animate-fade-in">
       <PageHeader
         title="Transactions"
-        subtitle={`${filteredTransactions.length} transactions`}
+        subtitle="Every entry in the ledger, newest first"
         actions={
-          <div className="flex gap-2">
-            <Button variant="outline">
+          <>
+            <Button variant="outline" onClick={exportPage} disabled={transactions.length === 0}>
               <Download className="h-4 w-4" />
-              Export
+              Export this page
             </Button>
-            <Button onClick={() => setShowCreateModal(true)}>
+            <Button onClick={() => setCreating(true)}>
               <Plus className="h-4 w-4" />
-              New Transaction
+              New transaction
             </Button>
-          </div>
+          </>
         }
       />
 
-      {/* Summary Cards */}
-      <div className="grid gap-4 md:grid-cols-4">
-        <Card>
-          <CardContent className="p-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-sm text-slate-500">Today's Transactions</p>
-                <p className="text-2xl font-bold text-slate-900">{todayTransactions.length}</p>
-              </div>
-              <div className="rounded-lg bg-purple-100 p-2">
-                <ArrowLeftRight className="h-5 w-5 text-purple-600" />
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardContent className="p-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-sm text-slate-500">Total Volume</p>
-                <p className="text-2xl font-bold text-slate-900">{formatCurrency(totalVolume)}</p>
-              </div>
-              <div className="rounded-lg bg-success-50 p-2">
-                <ArrowDownRight className="h-5 w-5 text-success-600" />
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardContent className="p-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-sm text-slate-500">Pending</p>
-                <p className="text-2xl font-bold text-warning-600">{pendingCount}</p>
-              </div>
-              <div className="rounded-lg bg-warning-50 p-2">
-                <RefreshCw className="h-5 w-5 text-warning-600" />
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardContent className="p-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-sm text-slate-500">Success Rate</p>
-                <p className="text-2xl font-bold text-success-600">99.2%</p>
-              </div>
-              <div className="rounded-lg bg-success-50 p-2">
-                <ArrowUpRight className="h-5 w-5 text-success-600" />
-              </div>
-            </div>
-          </CardContent>
-        </Card>
+      <div className="grid gap-4 md:grid-cols-3">
+        <StatTile label="Transactions today" value={summary?.today.transactions.toLocaleString()} icon={ArrowLeftRight} />
+        <StatTile label="Volume today" value={summary ? formatCents(summary.today.volume) : undefined} note="FXUSD entries" icon={TrendingUp} tone="success" />
+        <StatTile label="Matching these filters" value={data?.total?.toLocaleString()} icon={ListFilter} />
       </div>
 
-      {/* Filters */}
-      <Card>
-        <CardContent className="p-4">
-          <div className="flex flex-wrap gap-4">
-            <div className="flex-1 min-w-64">
-              <div className="relative">
-                <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                <Input
-                  placeholder="Search by ID, description, or account..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  className="pl-10"
-                />
-              </div>
-            </div>
-            <Select
-              options={transactionTypeOptions}
-              value={typeFilter}
-              onChange={(e) => setTypeFilter(e.target.value)}
-              className="w-40"
-            />
-            <Select
-              options={statusOptions}
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              className="w-36"
-            />
-            <Button variant="outline">
-              <Calendar className="h-4 w-4" />
-              Date Range
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
+      <Filters>
+        <SearchInput value={search} onChange={setSearch} placeholder="Search by ID, memo, reference or account" />
+        <Select aria-label="Type" value={type} onChange={(e) => setType(e.target.value)} options={[{ value: '', label: 'All types' }, ...TYPES.map((value) => ({ value, label: humanize(value) }))]} />
+        <Input aria-label="From date" type="date" value={from} max={to || undefined} onChange={(e) => setFrom(e.target.value)} />
+        <Input aria-label="To date" type="date" value={to} min={from || undefined} onChange={(e) => setTo(e.target.value)} />
+      </Filters>
 
-      {/* Transactions Table */}
-      <Table>
-        <TableHeader>
-          <TableRow>
-            <TableHead>Transaction</TableHead>
-            <TableHead>Type</TableHead>
-            <TableHead>From</TableHead>
-            <TableHead>To</TableHead>
-            <TableHead className="text-right">Amount</TableHead>
-            <TableHead>Status</TableHead>
-            <TableHead>Date</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {filteredTransactions.map((txn) => (
-            <TableRow key={txn.transaction_id}>
-              <TableCell>
-                <div>
-                  <p className="font-medium">{txn.description}</p>
-                  <p className="text-xs text-slate-500 font-mono">{txn.transaction_id}</p>
-                </div>
-              </TableCell>
-              <TableCell>
-                <TransactionTypeBadge type={txn.transaction_type} />
-              </TableCell>
-              <TableCell>
-                <span className="font-mono text-sm text-slate-600">
-                  {txn.debit_account === 'EXTERNAL' || txn.debit_account === 'SYSTEM'
-                    ? txn.debit_account
-                    : formatAccountId(txn.debit_account).slice(0, 9) + '...'}
-                </span>
-              </TableCell>
-              <TableCell>
-                <span className="font-mono text-sm text-slate-600">
-                  {txn.credit_account === 'EXTERNAL' || txn.credit_account === 'SYSTEM'
-                    ? txn.credit_account
-                    : formatAccountId(txn.credit_account).slice(0, 9) + '...'}
-                </span>
-              </TableCell>
-              <TableCell className="text-right">
-                <span className="font-medium tabular-nums text-slate-900">
-                  {formatCurrency(txn.amount)}
-                </span>
-              </TableCell>
-              <TableCell>
-                <StatusBadge status={txn.status} />
-              </TableCell>
-              <TableCell>
-                <div>
-                  <p className="text-slate-900">{new Date(txn.created_at).toLocaleDateString()}</p>
-                  <p className="text-xs text-slate-500">{new Date(txn.created_at).toLocaleTimeString()}</p>
-                </div>
-              </TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
-
-      {/* Create Transaction Modal */}
-      <Modal
-        open={showCreateModal}
-        onClose={() => setShowCreateModal(false)}
-        title="New Transaction"
-        description="Post a new ledger transaction"
-        size="md"
+      <Listing
+        columns={['Transaction', 'Type', 'From', 'To', 'Amount>', 'Status', 'Date (UTC)']}
+        loading={loading}
+        error={error}
+        count={transactions.length}
+        empty={{ title: 'No transactions found', description: 'Post one, or change the filters.' }}
       >
-        <form className="space-y-4">
-          <Select
-            label="Transaction Type"
-            options={transactionTypeOptions.filter((o) => o.value)}
-            placeholder="Select type"
-          />
+        {transactions.map((transaction) => (
+          <TableRow key={transaction.id}>
+            <TableCell>
+              <p className="font-medium">{transaction.memo || humanize(transaction.type)}</p>
+              <p className="font-mono text-xs text-slate-500">{transaction.id}</p>
+            </TableCell>
+            <TableCell><Badge variant="purple" className="whitespace-nowrap">{humanize(transaction.type)}</Badge></TableCell>
+            <TableCell><AccountLink id={transaction.debit_account} /></TableCell>
+            <TableCell><AccountLink id={transaction.credit_account} /></TableCell>
+            <TableCell className="text-right font-medium tabular-nums">{formatAmount(transaction.amount)}</TableCell>
+            <TableCell><StatusBadge status={transaction.status} /></TableCell>
+            <TableCell className="whitespace-nowrap text-slate-500">{formatDateTime(transaction.created_at)}</TableCell>
+          </TableRow>
+        ))}
+      </Listing>
+      <Pager page={page} shown={transactions.length} total={data?.total} noun="transactions" onNext={onNext} onPrevious={onPrevious} />
+
+      {creating && (
+        <FormModal
+          title="New transaction"
+          description="Money moves from the debit account to the credit account"
+          submitLabel="Post transaction"
+          onClose={() => setCreating(false)}
+          onSubmit={(value) =>
+            api.post('/transactions', {
+              type: value('type'),
+              debit_account: value('debit'),
+              credit_account: value('credit'),
+              amount: { value: toCents(value('amount') ?? ''), currency: value('currency') },
+              memo: value('memo'),
+              reference: value('reference'),
+            })
+          }
+        >
+          <Select label="Type" name="type" options={['TRANSFER', 'PAYMENT', 'FEE', 'ADJUSTMENT'].map((value) => ({ value, label: humanize(value) }))} />
+          <Input label="Debit account" name="debit" placeholder="CH-RETL-XXXXXXXX-XX" className="font-mono" required />
+          <Input label="Credit account" name="credit" placeholder="SV-RETL-XXXXXXXX-XX" className="font-mono" required />
           <div className="grid grid-cols-2 gap-4">
-            <Input
-              label="Debit Account"
-              placeholder="Source account ID"
-            />
-            <Input
-              label="Credit Account"
-              placeholder="Destination account ID"
-            />
+            <Input label="Amount" name="amount" type="number" min="0.01" step="0.01" required />
+            <Select label="Currency" name="currency" options={CURRENCY_OPTIONS} />
           </div>
-          <Input
-            label="Amount"
-            type="number"
-            placeholder="0.00"
-            hint="Amount in F$"
-          />
-          <Input
-            label="Description"
-            placeholder="Transaction description"
-          />
-          <Input
-            label="Reference ID"
-            placeholder="Optional external reference"
-          />
-          <div className="flex justify-end gap-3 pt-4">
-            <Button variant="outline" onClick={() => setShowCreateModal(false)}>
-              Cancel
-            </Button>
-            <Button>
-              <Plus className="h-4 w-4" />
-              Post Transaction
-            </Button>
-          </div>
-        </form>
-      </Modal>
+          <Input label="Memo" name="memo" maxLength={255} />
+          <Input label="Reference" name="reference" />
+        </FormModal>
+      )}
     </div>
   )
 }

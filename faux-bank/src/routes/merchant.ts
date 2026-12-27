@@ -1,16 +1,20 @@
-import { Hono } from 'hono';
+import { Context, Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import {
+  AuthorizationStatus,
   CardAuthorizationRequest,
   CaptureRequest,
   RefundRequest,
   formatAmount,
 } from '../types';
+import { accountScope } from '../services/account-scope';
+import { createLedgerService } from '../services/ledger';
 import { createMerchantService } from '../services/merchant';
 import { requireCapability } from '../middleware/auth';
 import { checkTransactionRateLimit } from '../middleware/rate-limit';
 import { Errors, errorResponse, handleError } from '../utils/errors';
+import { assertAccountAccess } from './helpers';
 
 type Env = {
   DB: D1Database;
@@ -18,6 +22,46 @@ type Env = {
 };
 
 const merchant = new Hono<{ Bindings: Env }>();
+
+/** Throw if an authorization belongs to a merchant outside the agent's scope. */
+async function assertAuthorizationAccess(c: Context, authorizationId: string): Promise<void> {
+  const authorization = await createMerchantService(c.env.DB).getAuthorization(authorizationId);
+  if (authorization) assertAccountAccess(c, authorization.merchant_account_id);
+}
+
+/** Throw if a payment went to an account outside the agent's scope. */
+async function assertPayeeAccess(c: Context, transactionId: string): Promise<void> {
+  const transaction = await createLedgerService(c.env.DB).getTransaction(transactionId);
+  if (transaction) assertAccountAccess(c, transaction.credit_account);
+}
+
+const ListAuthorizationsQuery = z.object({
+  q: z.string().max(64).optional(),
+  status: AuthorizationStatus.optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  cursor: z.string().optional(),
+});
+
+/**
+ * GET /commercial/merchant/authorizations - List card authorizations
+ */
+merchant.get(
+  '/authorizations',
+  requireCapability('MERCHANT_PROCESSING'),
+  zValidator('query', ListAuthorizationsQuery),
+  async (c) => {
+    try {
+      return c.json(
+        await createMerchantService(c.env.DB).listAuthorizations({
+          ...c.req.valid('query'),
+          scope: accountScope(c.get('agent')),
+        })
+      );
+    } catch (error) {
+      return errorResponse(c, handleError(error));
+    }
+  }
+);
 
 /**
  * POST /commercial/merchant/authorize - Authorize card transaction
@@ -30,6 +74,8 @@ merchant.post(
     try {
       const request = c.req.valid('json');
       const agentId = c.get('agentId');
+
+      assertAccountAccess(c, request.merchant_account);
 
       // Check transaction rate limit
       const withinRateLimit = await checkTransactionRateLimit(c, request.amount.value);
@@ -69,6 +115,7 @@ merchant.post(
       const agentId = c.get('agentId');
 
       const merchantService = createMerchantService(c.env.DB);
+      await assertAuthorizationAccess(c, request.authorization_id);
       const result = await merchantService.capture(request, agentId);
 
       return c.json({
@@ -95,6 +142,7 @@ merchant.post(
       const agentId = c.get('agentId');
 
       const merchantService = createMerchantService(c.env.DB);
+      await assertPayeeAccess(c, request.original_transaction_id);
       const transaction = await merchantService.refund(request, agentId);
 
       return c.json({
@@ -124,6 +172,7 @@ merchant.post(
       const { authorization_id } = c.req.valid('json');
 
       const merchantService = createMerchantService(c.env.DB);
+      await assertAuthorizationAccess(c, authorization_id);
       await merchantService.void(authorization_id);
 
       return c.json({ success: true });
@@ -156,6 +205,7 @@ merchant.post(
       const agentId = c.get('agentId');
 
       const merchantService = createMerchantService(c.env.DB);
+      await assertPayeeAccess(c, request.transaction_id);
       const result = await merchantService.simulateChargeback(
         request.transaction_id,
         request.reason_code,

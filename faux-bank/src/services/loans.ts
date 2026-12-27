@@ -512,6 +512,20 @@ export function createLoanService(db: D1Database): LoanService {
       addEntry('ESCROW', toEscrow, SYSTEM_ACCOUNTS.ESCROW_POOL, 'escrow');
       addEntry('FEE', toFees, SYSTEM_ACCOUNTS.FEE_INCOME, 'fees');
       const transactionIds = entries.map((entry) => entry.id!);
+      // The split above is only right for the balances it was computed from.
+      entries[0].only_if = {
+        sql: `EXISTS (SELECT 1 FROM loans WHERE id = ? AND current_principal = ?
+                AND accrued_interest_micros = ? AND fees_due = ? AND escrow_balance = ?
+                AND payments_made = ?)`,
+        params: [
+          loanId,
+          loan.current_principal,
+          loan.accrued_interest_micros,
+          loan.fees_due,
+          loan.escrow.balance,
+          loan.payments_made,
+        ],
+      };
 
       if (paidOff && newEscrowBalance > 0) {
         entries.push({
@@ -671,6 +685,10 @@ export function createLoanService(db: D1Database): LoanService {
             reference: loanId,
             memo: `Escrow ${request.purpose} paid to ${request.payee}`,
             agent_id: agentId,
+            only_if: {
+              sql: `(SELECT escrow_balance FROM loans WHERE id = ?) >= ?`,
+              params: [loanId, request.amount],
+            },
           },
         ],
         [

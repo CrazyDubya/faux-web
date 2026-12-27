@@ -64,6 +64,10 @@ must be reset first: `rm -rf .wrangler/state`, then migrate again.
 npm run dev
 ```
 
+### Web Console
+
+With the API running, `cd frontend && npm ci && npm run dev` starts a console for running the bank from a browser. See [the guide](docs/GUI_SHOWCASE.md).
+
 ### API Endpoints
 
 #### Agent Registration (No Auth Required)
@@ -144,6 +148,14 @@ A customer must pass CIP (`POST /v1/customers/:id/cip`) before cards, loans, ACH
 
 End-of-day processing runs from a daily cron trigger. To exercise it without waiting, advance time with `run_jobs`.
 
+### Limits
+
+Each agent has a request limit and a transaction limit per minute, plus an amount limit per transaction and per day. A request over the limit gets a 429 with `Retry-After`. Refunds and chargebacks of a payment can never add up to more than it.
+
+### Listings
+
+`GET /v1/accounts`, `/v1/transactions`, `/v1/customers` and `/v1/commercial/merchant/authorizations` take `q`, `limit` and `cursor`, and return `next_cursor` while there is more. Results stay within the agent's account scope, except customers, which have none.
+
 ## Currency
 
 Amounts are specified in cents and default to FauxUSD (FXUSD). Accounts can also be opened in FXEUR or FXGBP and funded through the FX service (smallest currency unit):
@@ -174,6 +186,7 @@ Amounts are specified in cents and default to FauxUSD (FXUSD). Accounts can also
 | FB-7xxx | TRANSFER    | ACH and wire errors   |
 | FB-8xxx | LOAN        | Loan errors           |
 | FB-9003 | SYSTEM      | Job already run       |
+| FB-9004 | SYSTEM      | Record changed during the request; try again |
 
 ## Testing Features
 

@@ -93,7 +93,7 @@ export async function createBank(app: { fetch: (...args: any[]) => any }) {
         agent_id: id,
         agent_type: type,
         capabilities_requested: capabilities,
-        rate_limits: { transactions_per_minute: 1000, amount_per_day: 100_000_000_000 },
+        rate_limits: { requests_per_minute: 10_000, transactions_per_minute: 1000, amount_per_day: 100_000_000_000 },
       },
       201
     );

@@ -8,12 +8,21 @@ import {
   RefundRequest,
   Amount,
   Transaction,
+  formatAmount,
 } from '../types';
 import { generateAuthorizationId, generateUUID } from '../utils/ids';
 import { Errors } from '../utils/errors';
 import { isValidAccountId } from '../utils/account-id';
 import { getNow } from '../utils/clock';
-import { createLedgerService } from './ledger';
+import {
+  canCover,
+  createLedgerService,
+  guardedAmount,
+  isGuardFailure,
+  PostingCondition,
+} from './ledger';
+import { accountScope, AccountScope } from './account-scope';
+import { applyCursor, encodeCursor } from '../utils/cursor';
 import { createCardService } from './cards';
 import { checkFailureInjection } from './failure-injection';
 
@@ -55,6 +64,11 @@ export interface MerchantService {
   expireAuthorizations(asOf: string): Promise<{ expired: number; released: number }>;
 
   getAuthorization(authorizationId: string): Promise<Authorization | null>;
+  listAuthorizations(options?: ListAuthorizationsOptions): Promise<{
+    authorizations: AuthorizationListing[];
+    total: number;
+    next_cursor?: string;
+  }>;
 
   simulateChargeback(
     transactionId: string,
@@ -66,6 +80,19 @@ export interface MerchantService {
     status: string;
     respond_by: string;
   }>;
+}
+
+export interface AuthorizationListing extends Authorization {
+  merchant_name?: string;
+  merchant_category_code?: string;
+}
+
+export interface ListAuthorizationsOptions {
+  status?: AuthorizationStatus;
+  q?: string;
+  limit?: number;
+  cursor?: string;
+  scope?: AccountScope;
 }
 
 export function createMerchantService(db: D1Database): MerchantService {
@@ -80,21 +107,58 @@ export function createMerchantService(db: D1Database): MerchantService {
     const remaining = authorization.amount.value - authorization.amount_captured;
     const now = (await getNow(db)).toISOString();
 
-    await db.batch([
-      db.prepare(`UPDATE authorizations SET status = ? WHERE id = ?`)
-        .bind(status, authorization.id),
+    // Both statements depend on the authorization being as it was read, so a
+    // hold can only be given back once.
+    const [, closed] = await db.batch([
       db.prepare(
         `UPDATE accounts SET
-          balance_available = balance_available + ?,
-          balance_held = balance_held - ?,
-          updated_at = ?
-         WHERE id = ?`
-      ).bind(remaining, remaining, now, authorization.customer_account_id),
+          balance_available = balance_available + ?1,
+          balance_held = balance_held - ?1,
+          updated_at = ?2
+         WHERE id = ?3 AND EXISTS (
+           SELECT 1 FROM authorizations
+           WHERE id = ?4 AND status = 'APPROVED' AND amount_captured = ?5)`
+      ).bind(
+        remaining,
+        now,
+        authorization.customer_account_id,
+        authorization.id,
+        authorization.amount_captured
+      ),
+      db.prepare(
+        `UPDATE authorizations SET status = ?
+         WHERE id = ? AND status = 'APPROVED' AND amount_captured = ?`
+      ).bind(status, authorization.id, authorization.amount_captured),
     ]);
+    if (closed.meta.changes === 0) throw Errors.conflict();
 
     const card = await cards.getCardByToken(authorization.card_token);
     if (card) await cards.releaseSpend(card.id, remaining, authorization.created_at);
     return remaining;
+  }
+
+  /**
+   * Condition: refunds and chargebacks of a payment, this one included, stay
+   * within what was paid.
+   */
+  function withinOriginal(original: Transaction, amount: number): PostingCondition {
+    return {
+      sql: `(SELECT COALESCE(SUM(amount), 0) FROM transactions
+             WHERE parent_transaction_id = ? AND type IN ('REFUND', 'CHARGEBACK')) + ? <= ?`,
+      params: [original.id, amount, original.amount.value],
+    };
+  }
+
+  /** How much of a payment has not been refunded or charged back yet. */
+  async function returnable(original: Transaction): Promise<number> {
+    const row = await db
+      .prepare(
+        `SELECT COALESCE(SUM(amount), 0) AS returned FROM transactions
+         WHERE parent_transaction_id = ? AND type IN ('REFUND', 'CHARGEBACK')`
+      )
+      .bind(original.id)
+      .first();
+    return original.amount.value - (row?.returned as number);
   }
 
   return {
@@ -234,20 +298,24 @@ export function createMerchantService(db: D1Database): MerchantService {
       const now = await getNow(db);
       const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000); // 7 days
 
+      const hold = guardedAmount(request.amount.value, [
+        canCover(customerAccountId, request.amount.value),
+      ]);
+
       // Place hold on customer account
-      await db.batch([
+      const placed = await db.batch([
         db.prepare(
           `INSERT INTO authorizations (
             id, merchant_account_id, card_token, customer_account_id,
             amount, currency, status, order_reference, capture_mode,
             metadata, created_at, expires_at, card_id, merchant_category_code
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ${hold.sql}, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).bind(
           authorizationId,
           request.merchant_account,
           request.card_token,
           customerAccountId,
-          request.amount.value,
+          ...hold.params,
           request.amount.currency,
           'APPROVED',
           request.order_reference || null,
@@ -267,7 +335,20 @@ export function createMerchantService(db: D1Database): MerchantService {
             updated_at = ?
            WHERE id = ?`
         ).bind(request.amount.value, request.amount.value, now.toISOString(), customerAccountId),
-      ]);
+      ]).catch((error) => {
+        // Another request took the money between the check above and here.
+        if (isGuardFailure(error)) return null;
+        throw error;
+      });
+      if (!placed) {
+        return {
+          authorization_id: authorizationId,
+          status: 'DECLINED' as AuthorizationStatus,
+          decline_reason: 'INSUFFICIENT_FUNDS' as DeclineReason,
+          amount_authorized: { value: 0, currency: request.amount.currency },
+          expires_at: now.toISOString(),
+        };
+      }
 
       if (resolved.cardId) {
         await cards.recordSpend(resolved.cardId, request.amount.value);
@@ -304,7 +385,8 @@ export function createMerchantService(db: D1Database): MerchantService {
       }
 
       // Determine capture amount
-      const captureAmount = request.amount?.value || authorization.amount.value;
+      const captureAmount =
+        request.amount?.value || authorization.amount.value - authorization.amount_captured;
 
       if (captureAmount > authorization.amount.value - authorization.amount_captured) {
         throw Errors.validationError({
@@ -317,6 +399,13 @@ export function createMerchantService(db: D1Database): MerchantService {
 
       // Create transaction and update balances
       const transactionId = generateUUID();
+      const captured = guardedAmount(captureAmount, [
+        {
+          sql: `EXISTS (SELECT 1 FROM authorizations
+                  WHERE id = ? AND status = 'APPROVED' AND amount_captured = ?)`,
+          params: [authorization.id, authorization.amount_captured],
+        },
+      ]);
 
       await db.batch([
         // Create transaction record
@@ -324,14 +413,14 @@ export function createMerchantService(db: D1Database): MerchantService {
           `INSERT INTO transactions (
             id, type, status, debit_account_id, credit_account_id,
             amount, currency, reference, agent_id, created_at, posted_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ${captured.sql}, ?, ?, ?, ?, ?)`
         ).bind(
           transactionId,
           'CAPTURE',
           'POSTED',
           authorization.customer_account_id,
           authorization.merchant_account_id,
-          captureAmount,
+          ...captured.params,
           authorization.amount.currency,
           authorization.order_reference || null,
           agentId || null,
@@ -348,7 +437,7 @@ export function createMerchantService(db: D1Database): MerchantService {
             transaction_id = ?
            WHERE id = ?`
         ).bind(
-          captureAmount >= authorization.amount.value ? 'CAPTURED' : 'APPROVED',
+          authorization.amount_captured + captureAmount >= authorization.amount.value ? 'CAPTURED' : 'APPROVED',
           captureAmount,
           now.toISOString(),
           transactionId,
@@ -372,7 +461,9 @@ export function createMerchantService(db: D1Database): MerchantService {
             updated_at = ?
            WHERE id = ?`
         ).bind(captureAmount, captureAmount, now.toISOString(), authorization.merchant_account_id),
-      ]);
+      ]).catch((error) => {
+        throw isGuardFailure(error) ? Errors.conflict() : error;
+      });
 
       return {
         transaction_id: transactionId,
@@ -397,11 +488,12 @@ export function createMerchantService(db: D1Database): MerchantService {
       }
 
       // Determine refund amount
-      const refundAmount = request.amount?.value || originalTransaction.amount.value;
+      const remaining = await returnable(originalTransaction);
+      const refundAmount = request.amount?.value || remaining;
 
-      if (refundAmount > originalTransaction.amount.value) {
+      if (remaining <= 0 || refundAmount > remaining) {
         throw Errors.validationError({
-          amount: ['Refund amount exceeds original transaction amount'],
+          amount: [`Refund exceeds the ${formatAmount({ value: remaining, currency: originalTransaction.amount.currency }).display} not yet refunded or charged back`],
         });
       }
 
@@ -413,6 +505,7 @@ export function createMerchantService(db: D1Database): MerchantService {
         credit_account: originalTransaction.debit_account, // Customer
         reference: `REFUND-${request.original_transaction_id}`,
         memo: request.reason || 'Refund',
+        only_if: withinOriginal(originalTransaction, refundAmount),
         parent_transaction_id: request.original_transaction_id,
         agent_id: agentId,
       });
@@ -465,6 +558,45 @@ export function createMerchantService(db: D1Database): MerchantService {
       return mapRowToAuthorization(result);
     },
 
+    async listAuthorizations(options = {}) {
+      const limit = Math.min(options.limit ?? 50, 200);
+      const scope = options.scope ?? accountScope(null);
+      let where = `WHERE ${scope.any('merchant_account_id', 'customer_account_id')}`;
+      const params: unknown[] = [...scope.params(2)];
+      if (options.status) {
+        where += ` AND status = ?`;
+        params.push(options.status);
+      }
+      if (options.q) {
+        where += ` AND (instr(lower(id), lower(?)) OR instr(lower(merchant_name), lower(?)))`;
+        params.push(options.q, options.q);
+      }
+      const from = `(SELECT z.*, m.name AS merchant_name FROM authorizations z
+                     JOIN accounts a ON a.id = z.merchant_account_id
+                     JOIN customers m ON m.id = a.owner_id)`;
+
+      const count = await db.prepare(`SELECT COUNT(*) AS n FROM ${from} ${where}`).bind(...params).first();
+      let query = `SELECT * FROM ${from} ${where}`;
+      if (options.cursor) query = applyCursor(query, params, options.cursor);
+      const result = await db
+        .prepare(`${query} ORDER BY created_at DESC, id DESC LIMIT ?`)
+        .bind(...params, limit + 1)
+        .all();
+
+      const authorizations = (result.results || []).map((row) => ({
+        ...mapRowToAuthorization(row),
+        merchant_name: (row.merchant_name as string) ?? undefined,
+        merchant_category_code: (row.merchant_category_code as string) ?? undefined,
+      }));
+      const more = authorizations.length > limit;
+      if (more) authorizations.pop();
+      return {
+        authorizations,
+        total: count!.n as number,
+        next_cursor: more ? encodeCursor(authorizations[authorizations.length - 1]) : undefined,
+      };
+    },
+
     async simulateChargeback(
       transactionId: string,
       reasonCode: string,
@@ -478,7 +610,13 @@ export function createMerchantService(db: D1Database): MerchantService {
         });
       }
 
+      const remaining = await returnable(transaction);
       const chargebackAmount = amount?.value || transaction.amount.value;
+      if (chargebackAmount > remaining) {
+        throw Errors.validationError({
+          amount: [`Chargeback exceeds the ${formatAmount({ value: remaining, currency: transaction.amount.currency }).display} not yet refunded or charged back`],
+        });
+      }
       const chargebackId = generateAuthorizationId().replace('AUTH', 'CHB');
       const now = await getNow(db);
       const respondBy = new Date(now.getTime() + 10 * 24 * 60 * 60 * 1000); // 10 days
@@ -488,37 +626,41 @@ export function createMerchantService(db: D1Database): MerchantService {
         throw Errors.accountNotFound(transaction.debit_account);
       }
 
-      // Create dispute record
-      await db
-        .prepare(
-          `INSERT INTO disputes (
-            id, transaction_id, customer_id, reason, status,
-            respond_by, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .bind(
-          chargebackId,
-          transactionId,
-          customerAccount.owner_id,
-          reasonCode,
-          'OPEN',
-          respondBy.toISOString(),
-          now.toISOString(),
-          now.toISOString()
-        )
-        .run();
-
-      // Debit merchant, credit customer (provisional)
-      await ledger.postTransaction({
-        type: 'CHARGEBACK',
-        amount: { value: chargebackAmount, currency: transaction.amount.currency },
-        debit_account: transaction.credit_account, // Merchant
-        credit_account: transaction.debit_account, // Customer
-        reference: `CHARGEBACK-${transactionId}`,
-        memo: `Chargeback: ${reasonCode}`,
-        parent_transaction_id: transactionId,
-        agent_id: agentId,
-      });
+      // Debit merchant, credit customer (provisional), and record the dispute
+      await ledger.postBatch(
+        [
+          {
+            type: 'CHARGEBACK',
+            amount: { value: chargebackAmount, currency: transaction.amount.currency },
+            debit_account: transaction.credit_account, // Merchant
+            credit_account: transaction.debit_account, // Customer
+            reference: `CHARGEBACK-${transactionId}`,
+            memo: `Chargeback: ${reasonCode}`,
+            parent_transaction_id: transactionId,
+            agent_id: agentId,
+            only_if: withinOriginal(transaction, chargebackAmount),
+          },
+        ],
+        [
+          db
+            .prepare(
+              `INSERT INTO disputes (
+                id, transaction_id, customer_id, reason, status,
+                respond_by, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .bind(
+              chargebackId,
+              transactionId,
+              customerAccount.owner_id,
+              reasonCode,
+              'OPEN',
+              respondBy.toISOString(),
+              now.toISOString(),
+              now.toISOString()
+            ),
+        ]
+      );
 
       return {
         chargeback_id: chargebackId,

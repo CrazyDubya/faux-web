@@ -4,6 +4,8 @@ import { z } from 'zod';
 import {
   CashTransactionRequest,
   CreateTransactionRequest,
+  AccountId,
+  TransactionStatus,
   TransactionType,
   formatAmount,
 } from '../types';
@@ -12,7 +14,7 @@ import { createLedgerService } from '../services/ledger';
 import { requireCapability, requireAccountAccess, validateTransactionAccess } from '../middleware/auth';
 import { SYSTEM_ACCOUNTS } from '../services/system-accounts';
 import { assertAccountAccess, withMovementLimits } from './helpers';
-import { checkTransactionRateLimit, checkDailyAmountLimit, recordDailyAmount } from '../middleware/rate-limit';
+import { accountScope } from '../services/account-scope';
 import { Errors, errorResponse, handleError } from '../utils/errors';
 
 type Env = {
@@ -47,27 +49,9 @@ transactions.post(
         ));
       }
 
-      // Check transaction rate limit
-      const withinRateLimit = await checkTransactionRateLimit(c, request.amount.value);
-      if (!withinRateLimit) {
-        return errorResponse(c, Errors.velocityExceeded('transactions_per_minute'));
-      }
-
-      // Check daily amount limit
-      const withinDailyLimit = await checkDailyAmountLimit(c, request.amount.value);
-      if (!withinDailyLimit) {
-        return errorResponse(c, Errors.limitExceeded('daily_amount', 0, request.amount.value));
-      }
-
-      const ledgerService = createLedgerService(c.env.DB);
-
-      const transaction = await ledgerService.postTransaction({
-        ...request,
-        agent_id: agentId,
-      });
-
-      // Count only transactions that actually posted toward the daily limit
-      await recordDailyAmount(c, request.amount.value);
+      const transaction = await withMovementLimits(c, request.amount.value, () =>
+        createLedgerService(c.env.DB).postTransaction({ ...request, agent_id: agentId })
+      );
 
       // Format amount for response
       const response = {
@@ -115,6 +99,40 @@ transactions.post(
       );
 
       return c.json({ ...transaction, amount: formatAmount(transaction.amount) }, 201);
+    } catch (error) {
+      return errorResponse(c, handleError(error));
+    }
+  }
+);
+
+const ListTransactionsQuery = z.object({
+  q: z.string().max(64).optional(),
+  type: TransactionType.optional(),
+  status: TransactionStatus.optional(),
+  account_id: AccountId.optional(),
+  from: z.string().datetime().optional(),
+  to: z.string().datetime().optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  cursor: z.string().optional(),
+});
+
+/**
+ * GET /transactions - List transactions across every account in scope
+ */
+transactions.get(
+  '/',
+  requireCapability('TRANSACTION_READ'),
+  zValidator('query', ListTransactionsQuery),
+  async (c) => {
+    try {
+      const result = await createLedgerService(c.env.DB).listTransactions({
+        ...c.req.valid('query'),
+        scope: accountScope(c.get('agent')),
+      });
+      return c.json({
+        ...result,
+        transactions: result.transactions.map((tx) => ({ ...tx, amount: formatAmount(tx.amount) })),
+      });
     } catch (error) {
       return errorResponse(c, handleError(error));
     }
@@ -175,11 +193,14 @@ const TransactionHistoryQuery = z.object({
   cursor: z.string().optional(),
 });
 
+/** Served at both /accounts/:id/transactions and under /transactions. */
+const accountHistory = new Hono<{ Bindings: Env }>();
+
 /**
  * GET /accounts/:accountId/transactions - Get transaction history
  * SECURITY FIX: Added account access control check
  */
-transactions.get(
+accountHistory.get(
   '/accounts/:accountId/transactions',
   requireCapability('TRANSACTION_READ'),
   requireAccountAccess('accountId'),
@@ -214,4 +235,6 @@ transactions.get(
   }
 );
 
-export { transactions };
+transactions.route('/', accountHistory);
+
+export { accountHistory, transactions };

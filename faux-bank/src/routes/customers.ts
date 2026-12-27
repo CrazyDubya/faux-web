@@ -21,6 +21,7 @@ const customers = new Hono<{ Bindings: Env }>();
 customers.onError((error, c) => errorResponse(c, handleError(error)));
 
 const ListCustomersQuery = z.object({
+  q: z.string().max(64).optional(),
   type: CustomerType.optional(),
   status: CustomerStatus.optional(),
   risk_rating: RiskRating.optional(),

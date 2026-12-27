@@ -2,6 +2,8 @@ import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import { AccountId, GenerateStatementRequest, RunJobRequest, ScheduledJobName } from '../types';
+import { accountScope } from '../services/account-scope';
+import { createConsoleService, EDITABLE_FEES, EditableFee } from '../services/console';
 import { createSchedulerService } from '../services/scheduler';
 import { createStatementService } from '../services/statements';
 import { requireCapability } from '../middleware/auth';
@@ -13,6 +15,41 @@ operations.onError((error, c) => errorResponse(c, handleError(error)));
 
 const BusinessDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const limit = z.coerce.number().int().min(1).max(200).default(50);
+
+/** GET /operations/summary - Overview figures for the simulated day */
+operations.get('/summary', requireCapability('ACCOUNT_READ'), requireCapability('TRANSACTION_READ'), async (c) =>
+  c.json(await createConsoleService(c.env.DB).getSummary(accountScope(c.get('agent'))))
+);
+
+const FeeChanges = z
+  .object(
+    Object.fromEntries(
+      EDITABLE_FEES.map((key) => [
+        key,
+        // Basis points stop at 100%; flat fees at F$10,000.
+        z.number().int().min(0).max(key.endsWith('_bps') ? 10_000 : 1_000_000).optional(),
+      ])
+    ) as Record<EditableFee, z.ZodOptional<z.ZodNumber>>
+  )
+  .strict()
+  .refine((fees) => Object.keys(fees).length > 0, 'Name at least one fee to change');
+
+/** GET /operations/config - The fee schedule */
+operations.get('/config', requireCapability('RATE_MANAGE'), async (c) =>
+  c.json({ config: await createConsoleService(c.env.DB).listFees() })
+);
+
+/** PATCH /operations/config - Change fees; applies from the next charge */
+operations.patch(
+  '/config',
+  requireCapability('RATE_MANAGE'),
+  zValidator('json', FeeChanges),
+  async (c) => {
+    const service = createConsoleService(c.env.DB);
+    await service.updateFees(c.req.valid('json'), c.get('agentId'));
+    return c.json({ config: await service.listFees() });
+  }
+);
 
 /** POST /operations/jobs - Run one job */
 operations.post(

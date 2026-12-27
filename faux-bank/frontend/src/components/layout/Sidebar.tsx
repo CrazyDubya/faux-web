@@ -12,8 +12,8 @@ import {
   ChevronLeft,
   ChevronRight,
   Landmark,
+  Users,
 } from 'lucide-react'
-import { useState } from 'react'
 
 interface NavItem {
   label: string
@@ -24,6 +24,7 @@ interface NavItem {
 
 const navItems: NavItem[] = [
   { label: 'Dashboard', path: '/', icon: LayoutDashboard },
+  { label: 'Customers', path: '/customers', icon: Users },
   { label: 'Accounts', path: '/accounts', icon: Wallet },
   { label: 'Transactions', path: '/transactions', icon: ArrowLeftRight },
   { label: 'Merchant', path: '/merchant', icon: Store },
@@ -33,8 +34,12 @@ const navItems: NavItem[] = [
   { label: 'Settings', path: '/settings', icon: Settings },
 ]
 
-export function Sidebar() {
-  const [collapsed, setCollapsed] = useState(false)
+interface SidebarProps {
+  collapsed: boolean
+  onToggle: () => void
+}
+
+export function Sidebar({ collapsed, onToggle }: SidebarProps) {
   const location = useLocation()
 
   return (
@@ -100,7 +105,8 @@ export function Sidebar() {
 
       {/* Collapse Toggle */}
       <button
-        onClick={() => setCollapsed(!collapsed)}
+        onClick={onToggle}
+        aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
         className="absolute -right-3 top-20 flex h-6 w-6 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-400 hover:text-slate-600 shadow-sm"
       >
         {collapsed ? (

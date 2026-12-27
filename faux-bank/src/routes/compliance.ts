@@ -5,6 +5,7 @@ import {
   OpenDisputeRequest,
   KycVerificationRequest,
   DisputeStatus,
+  KycStatus,
   formatAmount,
 } from '../types';
 import { createComplianceService } from '../services/compliance';
@@ -35,6 +36,45 @@ compliance.post(
       const result = await complianceService.submitKycVerification(request);
 
       return c.json(result, 202);
+    } catch (error) {
+      return errorResponse(c, handleError(error));
+    }
+  }
+);
+
+/**
+ * GET /compliance/kyc - List KYC verifications
+ */
+compliance.get(
+  '/kyc',
+  requireCapability('COMPLIANCE_READ'),
+  zValidator(
+    'query',
+    z.object({ customer_id: z.string().optional(), status: KycStatus.optional() })
+  ),
+  async (c) => {
+    try {
+      const service = createComplianceService(c.env.DB);
+      return c.json({ verifications: await service.listKycVerifications(c.req.valid('query')) });
+    } catch (error) {
+      return errorResponse(c, handleError(error));
+    }
+  }
+);
+
+/**
+ * POST /compliance/kyc/:verificationId/review - Approve or reject
+ */
+compliance.post(
+  '/kyc/:verificationId/review',
+  requireCapability('COMPLIANCE_WRITE'),
+  zValidator('json', z.object({ approved: z.boolean(), notes: z.string().max(512).optional() })),
+  async (c) => {
+    try {
+      const { approved, notes } = c.req.valid('json');
+      const id = c.req.param('verificationId');
+      await createComplianceService(c.env.DB).reviewKyc(id, approved, notes, c.get('agentId'));
+      return c.json({ success: true, status: approved ? 'APPROVED' : 'REJECTED' });
     } catch (error) {
       return errorResponse(c, handleError(error));
     }
@@ -89,11 +129,7 @@ compliance.post(
       const request = c.req.valid('json');
       const complianceService = createComplianceService(c.env.DB);
 
-      // Get customer ID from agent context or request
-      // For now, use a placeholder - in production, this would come from authenticated session
-      const customerId = 'CUST-UNKNOWN';
-
-      const result = await complianceService.openDispute(request, customerId);
+      const result = await complianceService.openDispute(request, c.get('agentId'));
 
       return c.json({
         dispute_id: result.dispute_id,
@@ -201,6 +237,28 @@ compliance.post(
       await complianceService.submitEvidence(disputeId, evidence);
 
       return c.json({ success: true, status: 'UNDER_REVIEW' });
+    } catch (error) {
+      return errorResponse(c, handleError(error));
+    }
+  }
+);
+
+/**
+ * POST /compliance/disputes/:disputeId/resolve - Decide a dispute
+ */
+compliance.post(
+  '/disputes/:disputeId/resolve',
+  requireCapability('COMPLIANCE_WRITE'),
+  zValidator(
+    'json',
+    z.object({ resolution: z.enum(['CUSTOMER', 'MERCHANT']), notes: z.string().max(512).optional() })
+  ),
+  async (c) => {
+    try {
+      const { resolution, notes } = c.req.valid('json');
+      const id = c.req.param('disputeId');
+      await createComplianceService(c.env.DB).resolveDispute(id, resolution, notes, c.get('agentId'));
+      return c.json({ success: true, status: `RESOLVED_${resolution}` });
     } catch (error) {
       return errorResponse(c, handleError(error));
     }

@@ -1,23 +1,30 @@
-import { BrowserRouter, Routes, Route } from 'react-router-dom'
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { Layout } from '@/components/layout/Layout'
+import { useSession } from '@/hooks/useQuery'
 import {
   Dashboard,
   Accounts,
   AccountDetail,
+  Customers,
   Transactions,
   Merchant,
   Agents,
   Compliance,
+  Connect,
   Testing,
   Settings,
 } from '@/pages'
 
 function App() {
+  const { token } = useSession()
+  if (!token) return <Connect />
+
   return (
     <BrowserRouter>
       <Routes>
         <Route element={<Layout />}>
           <Route path="/" element={<Dashboard />} />
+          <Route path="/customers" element={<Customers />} />
           <Route path="/accounts" element={<Accounts />} />
           <Route path="/accounts/:accountId" element={<AccountDetail />} />
           <Route path="/transactions" element={<Transactions />} />
@@ -26,6 +33,7 @@ function App() {
           <Route path="/compliance" element={<Compliance />} />
           <Route path="/testing" element={<Testing />} />
           <Route path="/settings" element={<Settings />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>
     </BrowserRouter>

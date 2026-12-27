@@ -5,7 +5,7 @@ import { secureHeaders } from 'hono/secure-headers';
 import { prettyJSON } from 'hono/pretty-json';
 
 import { accounts } from './routes/accounts';
-import { transactions } from './routes/transactions';
+import { accountHistory, transactions } from './routes/transactions';
 import { merchant } from './routes/merchant';
 import { agents } from './routes/agents';
 import { compliance } from './routes/compliance';
@@ -19,7 +19,6 @@ import { regulatory } from './routes/regulatory';
 import { operations } from './routes/operations';
 import { runScheduledCycle } from './services/scheduler';
 import { authMiddleware } from './middleware/auth';
-import { rateLimitMiddleware } from './middleware/rate-limit';
 import { AccountLedger } from './durable-objects/account-ledger';
 import { handleError, errorResponse, generateTraceId } from './utils/errors';
 
@@ -92,19 +91,17 @@ app.get('/health', (c) => {
 // API version prefix
 const v1 = new Hono<{ Bindings: Env }>();
 
-// Apply rate limiting to all v1 routes
-v1.use('*', rateLimitMiddleware());
-
 // Agent registration (no auth required)
 v1.route('/agents', agents);
 
-// Protected routes (require authentication)
+// Protected routes (require authentication, and count toward rate limits)
 const protectedRoutes = new Hono<{ Bindings: Env }>();
 protectedRoutes.use('*', authMiddleware());
 
 // Mount protected routes
 protectedRoutes.route('/accounts', accounts);
 protectedRoutes.route('/transactions', transactions);
+protectedRoutes.route('/', accountHistory);
 protectedRoutes.route('/commercial/merchant', merchant);
 protectedRoutes.route('/compliance', compliance);
 protectedRoutes.route('/customers', customers);
@@ -162,22 +159,6 @@ v1.route('/testing', testingRouter);
 
 // Mount protected routes to v1
 v1.route('/', protectedRoutes);
-
-// Also mount transaction history at the expected path
-v1.get(
-  '/accounts/:accountId/transactions',
-  authMiddleware(),
-  async (c) => {
-    // Forward to transactions route
-    const accountId = c.req.param('accountId');
-    const url = new URL(c.req.url);
-    const query = url.search;
-
-    // Create a sub-request to the transactions endpoint
-    const newUrl = `/v1/transactions/accounts/${accountId}/transactions${query}`;
-    return c.redirect(newUrl, 307);
-  }
-);
 
 // Mount v1 API
 app.route('/v1', v1);

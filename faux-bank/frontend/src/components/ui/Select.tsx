@@ -1,4 +1,4 @@
-import { forwardRef, type SelectHTMLAttributes } from 'react'
+import { forwardRef, useId, type SelectHTMLAttributes } from 'react'
 import { cn } from '@/lib/utils'
 import { ChevronDown } from 'lucide-react'
 
@@ -12,7 +12,8 @@ export interface SelectProps extends SelectHTMLAttributes<HTMLSelectElement> {
 
 const Select = forwardRef<HTMLSelectElement, SelectProps>(
   ({ className, error, label, hint, options, placeholder, id, ...props }, ref) => {
-    const inputId = id || props.name
+    const generatedId = useId()
+    const inputId = id || generatedId
 
     return (
       <div className="space-y-1.5">

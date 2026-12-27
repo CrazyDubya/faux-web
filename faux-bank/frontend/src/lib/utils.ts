@@ -1,74 +1,74 @@
 import { clsx, type ClassValue } from 'clsx'
 import { twMerge } from 'tailwind-merge'
+import type { Amount, Currency } from '@/types'
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
 }
 
-export function formatCurrency(cents: number, currency = 'FXUSD'): string {
-  const amount = cents / 100
-  const symbol = currency === 'FXUSD' ? 'F$' : currency === 'FXEUR' ? 'F€' : 'F£'
-  return `${symbol}${amount.toLocaleString('en-US', {
+const SYMBOLS: Record<Currency, string> = { FXUSD: 'F$', FXEUR: 'F€', FXGBP: 'F£' }
+
+export function formatCents(cents: number, currency: Currency = 'FXUSD'): string {
+  const digits = (Math.abs(cents) / 100).toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
-  })}`
+  })
+  return `${cents < 0 ? '-' : ''}${SYMBOLS[currency]}${digits}`
 }
 
-export function formatDate(date: string | Date, options?: Intl.DateTimeFormatOptions): string {
-  const d = typeof date === 'string' ? new Date(date) : date
-  return d.toLocaleDateString('en-US', {
+export function formatAmount(amount: Amount): string {
+  return formatCents(amount.value, amount.currency)
+}
+
+/** The bank keeps its days in UTC, so times are shown in UTC too. */
+export function formatDate(date: string): string {
+  return new Date(date).toLocaleDateString('en-US', {
     year: 'numeric',
     month: 'short',
     day: 'numeric',
-    ...options,
+    timeZone: 'UTC',
   })
 }
 
-export function formatDateTime(date: string | Date): string {
-  const d = typeof date === 'string' ? new Date(date) : date
-  return d.toLocaleString('en-US', {
+export function formatDateTime(date: string): string {
+  return new Date(date).toLocaleString('en-US', {
     year: 'numeric',
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
+    timeZone: 'UTC',
   })
 }
 
-export function formatAccountId(id: string): string {
-  if (id.length !== 16) return id
-  return `${id.slice(0, 4)}-${id.slice(4, 8)}-${id.slice(8, 12)}-${id.slice(12)}`
+const ACRONYMS = /\b(ach|fx|ctr|id)\b/gi
+
+/** ACH_CREDIT becomes "ACH credit", UNDER_REVIEW "Under review". */
+export function humanize(code: string): string {
+  const words = code.replace(/_/g, ' ').toLowerCase()
+  const sentence = words.charAt(0).toUpperCase() + words.slice(1)
+  return sentence.replace(ACRONYMS, (word) => word.toUpperCase())
 }
 
-export function truncate(str: string, length: number): string {
-  if (str.length <= length) return str
-  return str.slice(0, length) + '...'
+/** Read a money field as whole cents. */
+export function toCents(value: string): number {
+  const cents = Math.round(Number(value) * 100)
+  if (!Number.isFinite(cents) || cents <= 0) throw new Error('Enter an amount greater than zero')
+  return cents
 }
 
-export function capitalize(str: string): string {
-  return str.charAt(0).toUpperCase() + str.slice(1).toLowerCase()
-}
-
-export function getInitials(name: string): string {
-  return name
-    .split(' ')
-    .map((part) => part[0])
-    .join('')
-    .toUpperCase()
-    .slice(0, 2)
-}
-
-export function debounce<T extends (...args: Parameters<T>) => void>(
-  fn: T,
-  delay: number
-): (...args: Parameters<T>) => void {
-  let timeoutId: ReturnType<typeof setTimeout>
-  return (...args: Parameters<T>) => {
-    clearTimeout(timeoutId)
-    timeoutId = setTimeout(() => fn(...args), delay)
+/** Download rows as a CSV file. */
+export function downloadCsv(filename: string, rows: (string | number)[][]) {
+  const cell = (value: string | number) => {
+    // A leading =, +, - or @ in text would run as a formula in a spreadsheet.
+    const text = typeof value === 'string' && /^[=+\-@\t\r]/.test(value) ? `'${value}` : String(value)
+    return `"${text.replace(/"/g, '""')}"`
   }
-}
-
-export function generateTraceId(): string {
-  return `trace-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+  const csv = rows.map((row) => row.map(cell).join(',')).join('\r\n')
+  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.click()
+  URL.revokeObjectURL(url)
 }

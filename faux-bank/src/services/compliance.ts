@@ -10,9 +10,11 @@ import {
   KycVerificationRequest,
   Amount,
 } from '../types';
-import { generateDisputeId, generateKycId } from '../utils/ids';
+import { generateDisputeId, generateKycId, generateUUID } from '../utils/ids';
 import { Errors } from '../utils/errors';
-import { createLedgerService } from './ledger';
+import { getNow } from '../utils/clock';
+import { createLedgerService, PostTransactionRequest } from './ledger';
+import { FX_POSITION_ACCOUNTS, SYSTEM_ACCOUNTS } from './system-accounts';
 
 /**
  * Compliance Service
@@ -22,16 +24,21 @@ import { createLedgerService } from './ledger';
 
 export interface ComplianceService {
   // Disputes
-  openDispute(request: OpenDisputeRequest, customerId: string): Promise<{
+  openDispute(request: OpenDisputeRequest, agentId?: string): Promise<{
     dispute_id: string;
     status: DisputeStatus;
     provisional_credit?: Amount;
     respond_by: string;
   }>;
   getDispute(disputeId: string): Promise<Dispute | null>;
-  listDisputes(options?: { customer_id?: string; status?: DisputeStatus }): Promise<Dispute[]>;
+  listDisputes(options?: { customer_id?: string; status?: DisputeStatus }): Promise<DisputeListing[]>;
   submitEvidence(disputeId: string, evidence: Record<string, unknown>): Promise<void>;
-  resolveDispute(disputeId: string, resolution: 'CUSTOMER' | 'MERCHANT', notes?: string): Promise<void>;
+  resolveDispute(
+    disputeId: string,
+    resolution: 'CUSTOMER' | 'MERCHANT',
+    notes?: string,
+    agentId?: string
+  ): Promise<void>;
 
   // KYC
   submitKycVerification(request: KycVerificationRequest): Promise<{
@@ -40,14 +47,36 @@ export interface ComplianceService {
   }>;
   getKycVerification(verificationId: string): Promise<KycVerification | null>;
   getKycStatus(customerId: string): Promise<KycStatus>;
-  reviewKyc(verificationId: string, approved: boolean, notes?: string): Promise<void>;
+  listKycVerifications(options?: {
+    customer_id?: string;
+    status?: KycStatus;
+  }): Promise<(KycVerification & { customer_name: string })[]>;
+  /** Decide a pending verification. A decision is final. */
+  reviewKyc(
+    verificationId: string,
+    approved: boolean,
+    notes?: string,
+    agentId?: string
+  ): Promise<void>;
+}
+
+/** A dispute with the payment it is about. */
+export interface DisputeListing extends Dispute {
+  customer_name: string;
+  account_id: string;
+  amount: Amount;
+}
+
+/** Where the bank's own money for a provisional credit comes from. */
+function creditSource(currency: Amount['currency']): string {
+  return currency === 'FXUSD' ? SYSTEM_ACCOUNTS.LIQUIDITY : FX_POSITION_ACCOUNTS[currency];
 }
 
 export function createComplianceService(db: D1Database): ComplianceService {
   const ledger = createLedgerService(db);
 
   return {
-    async openDispute(request: OpenDisputeRequest, customerId: string) {
+    async openDispute(request: OpenDisputeRequest, agentId?: string) {
       // Validate transaction exists
       const transaction = await ledger.getTransaction(request.transaction_id);
       if (!transaction) {
@@ -68,53 +97,64 @@ export function createComplianceService(db: D1Database): ComplianceService {
         });
       }
 
-      const disputeId = generateDisputeId();
-      const now = new Date();
-      const respondBy = new Date(now.getTime() + 10 * 24 * 60 * 60 * 1000); // 10 days
-
-      // Determine if provisional credit should be issued (Reg E simulation)
-      let provisionalCredit: Amount | undefined;
-      let provisionalCreditTxId: string | undefined;
-
-      // Issue provisional credit for consumer disputes under F$500
-      if (transaction.amount.value <= 50000) {
-        provisionalCredit = transaction.amount;
-
-        // Create provisional credit transaction
-        const creditTx = await ledger.postTransaction({
-          type: 'ADJUSTMENT',
-          amount: transaction.amount,
-          debit_account: 'CH-COMM-SEEDBANK-AA', // System account
-          credit_account: transaction.debit_account, // Customer
-          reference: `PROVISIONAL-${disputeId}`,
-          memo: 'Provisional credit pending dispute resolution',
+      // The dispute belongs to whoever paid.
+      const payer = await db
+        .prepare(
+          `SELECT c.id, c.type FROM accounts a JOIN customers c ON c.id = a.owner_id WHERE a.id = ?`
+        )
+        .bind(transaction.debit_account)
+        .first();
+      if (!payer || payer.type === 'SYSTEM') {
+        throw Errors.validationError({
+          transaction_id: ['Only a payment from a customer account can be disputed'],
         });
-
-        provisionalCreditTxId = creditTx.id;
       }
 
-      await db
-        .prepare(
-          `INSERT INTO disputes (
-            id, transaction_id, customer_id, reason, description, status,
-            provisional_credit_amount, provisional_credit_transaction_id,
-            respond_by, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .bind(
-          disputeId,
-          request.transaction_id,
-          customerId,
-          request.reason,
-          request.description || null,
-          'OPEN',
-          provisionalCredit?.value || null,
-          provisionalCreditTxId || null,
-          respondBy.toISOString(),
-          now.toISOString(),
-          now.toISOString()
-        )
-        .run();
+      const disputeId = generateDisputeId();
+      const now = await getNow(db);
+      const respondBy = new Date(now.getTime() + 10 * 24 * 60 * 60 * 1000); // 10 days
+
+      // Issue provisional credit for consumer disputes up to F$500 (Reg E simulation)
+      const provisionalCredit = transaction.amount.value <= 50000 ? transaction.amount : undefined;
+      const creditId = provisionalCredit ? generateUUID() : null;
+      const credits: PostTransactionRequest[] = provisionalCredit
+        ? [
+            {
+              id: creditId!,
+              type: 'ADJUSTMENT',
+              amount: provisionalCredit,
+              debit_account: creditSource(provisionalCredit.currency),
+              credit_account: transaction.debit_account,
+              reference: `PROVISIONAL-${disputeId}`,
+              memo: 'Provisional credit pending dispute resolution',
+              agent_id: agentId,
+            },
+          ]
+        : [];
+
+      await ledger.postBatch(credits, [
+        db
+          .prepare(
+            `INSERT INTO disputes (
+              id, transaction_id, customer_id, reason, description, status,
+              provisional_credit_amount, provisional_credit_transaction_id,
+              respond_by, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            disputeId,
+            request.transaction_id,
+            payer.id as string,
+            request.reason,
+            request.description || null,
+            'OPEN',
+            provisionalCredit?.value ?? null,
+            creditId,
+            respondBy.toISOString(),
+            now.toISOString(),
+            now.toISOString()
+          ),
+      ]);
 
       return {
         dispute_id: disputeId,
@@ -137,25 +177,33 @@ export function createComplianceService(db: D1Database): ComplianceService {
       return mapRowToDispute(result);
     },
 
-    async listDisputes(options?: { customer_id?: string; status?: DisputeStatus }): Promise<Dispute[]> {
-      let query = `SELECT * FROM disputes WHERE 1=1`;
+    async listDisputes(options?: { customer_id?: string; status?: DisputeStatus }) {
+      let query = `SELECT d.*, c.name AS customer_name, t.debit_account_id, t.amount, t.currency
+                   FROM disputes d
+                   JOIN customers c ON c.id = d.customer_id
+                   JOIN transactions t ON t.id = d.transaction_id WHERE 1=1`;
       const params: unknown[] = [];
 
       if (options?.customer_id) {
-        query += ` AND customer_id = ?`;
+        query += ` AND d.customer_id = ?`;
         params.push(options.customer_id);
       }
 
       if (options?.status) {
-        query += ` AND status = ?`;
+        query += ` AND d.status = ?`;
         params.push(options.status);
       }
 
-      query += ` ORDER BY created_at DESC LIMIT 100`;
+      query += ` ORDER BY d.created_at DESC LIMIT 200`;
 
       const results = await db.prepare(query).bind(...params).all();
 
-      return (results.results || []).map(mapRowToDispute);
+      return (results.results || []).map((row) => ({
+        ...mapRowToDispute(row),
+        customer_name: row.customer_name as string,
+        account_id: row.debit_account_id as string,
+        amount: { value: row.amount, currency: row.currency } as Amount,
+      }));
     },
 
     async submitEvidence(disputeId: string, evidence: Record<string, unknown>): Promise<void> {
@@ -172,7 +220,7 @@ export function createComplianceService(db: D1Database): ComplianceService {
         });
       }
 
-      const now = new Date().toISOString();
+      const now = (await getNow(db)).toISOString();
       const metadata = {
         ...dispute.metadata,
         evidence: [...(dispute.metadata?.evidence as unknown[] || []), { submitted_at: now, ...evidence }],
@@ -186,45 +234,69 @@ export function createComplianceService(db: D1Database): ComplianceService {
         .run();
     },
 
-    async resolveDispute(disputeId: string, resolution: 'CUSTOMER' | 'MERCHANT', notes?: string): Promise<void> {
+    async resolveDispute(
+      disputeId: string,
+      resolution: 'CUSTOMER' | 'MERCHANT',
+      notes?: string,
+      agentId?: string
+    ): Promise<void> {
       const dispute = await this.getDispute(disputeId);
       if (!dispute) {
         throw Errors.validationError({
           dispute_id: ['Dispute not found'],
         });
       }
+      if (dispute.status.startsWith('RESOLVED')) {
+        throw Errors.validationError({ dispute_id: ['Dispute is already resolved'] });
+      }
 
-      const now = new Date().toISOString();
-      const status = resolution === 'CUSTOMER' ? 'RESOLVED_CUSTOMER' : 'RESOLVED_MERCHANT';
+      const now = (await getNow(db)).toISOString();
+      const entries: PostTransactionRequest[] = [];
 
-      // If resolved in merchant's favor and provisional credit was issued, reverse it
+      // Resolved in the merchant's favor, a provisional credit is taken back,
+      // even if the customer has spent it.
       if (resolution === 'MERCHANT' && dispute.provisional_credit_transaction_id) {
-        const transaction = await ledger.getTransaction(dispute.transaction_id);
-        if (transaction && dispute.provisional_credit_amount) {
-          // Reverse provisional credit
-          await ledger.postTransaction({
+        const credit = await ledger.getTransaction(dispute.provisional_credit_transaction_id);
+        if (credit) {
+          entries.push({
             type: 'ADJUSTMENT',
-            amount: { value: dispute.provisional_credit_amount, currency: 'FXUSD' },
-            debit_account: transaction.debit_account, // Customer
-            credit_account: 'CH-COMM-SEEDBANK-AA', // System account
+            amount: credit.amount,
+            debit_account: credit.credit_account,
+            credit_account: credit.debit_account,
             reference: `REVERSE-PROVISIONAL-${disputeId}`,
+            idempotency_key: `REVERSE-PROVISIONAL-${disputeId}`,
             memo: 'Provisional credit reversed - dispute resolved in merchant favor',
-            parent_transaction_id: dispute.provisional_credit_transaction_id,
+            parent_transaction_id: credit.id,
+            agent_id: agentId,
+            allow_overdraft: true,
           });
         }
       }
 
-      await db
-        .prepare(
-          `UPDATE disputes SET status = ?, resolution = ?, resolved_at = ?, updated_at = ? WHERE id = ?`
-        )
-        .bind(status, notes || `Resolved in ${resolution.toLowerCase()} favor`, now, now, disputeId)
-        .run();
+      await ledger.postBatch(entries, [
+        db
+          .prepare(
+            `UPDATE disputes SET status = ?, resolution = ?, resolved_at = ?, updated_at = ? WHERE id = ?`
+          )
+          .bind(
+            resolution === 'CUSTOMER' ? 'RESOLVED_CUSTOMER' : 'RESOLVED_MERCHANT',
+            notes || `Resolved in ${resolution.toLowerCase()} favor`,
+            now,
+            now,
+            disputeId
+          ),
+      ]);
     },
 
     async submitKycVerification(request: KycVerificationRequest) {
+      const customer = await db
+        .prepare(`SELECT id FROM customers WHERE id = ?`)
+        .bind(request.customer_id)
+        .first();
+      if (!customer) throw Errors.customerNotFound(request.customer_id);
+
       const verificationId = generateKycId();
-      const now = new Date();
+      const now = await getNow(db);
       const expiresAt = new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000); // 1 year
 
       await db
@@ -248,8 +320,9 @@ export function createComplianceService(db: D1Database): ComplianceService {
 
       // Simulate auto-approval for testing (80% approval rate)
       if (Math.random() < 0.8) {
-        setTimeout(async () => {
-          await this.reviewKyc(verificationId, true, 'Auto-approved by simulation');
+        setTimeout(() => {
+          // Someone may have decided it first; their decision stands.
+          this.reviewKyc(verificationId, true, 'Auto-approved by simulation').catch(() => {});
         }, 1000);
       }
 
@@ -304,7 +377,34 @@ export function createComplianceService(db: D1Database): ComplianceService {
       return 'PENDING'; // Default to pending if no verifications exist
     },
 
-    async reviewKyc(verificationId: string, approved: boolean, notes?: string): Promise<void> {
+    async listKycVerifications(options = {}) {
+      let query = `SELECT k.*, c.name AS customer_name FROM kyc_verifications k
+                   JOIN customers c ON c.id = k.customer_id WHERE 1 = 1`;
+      const params: unknown[] = [];
+      if (options.customer_id) {
+        query += ` AND k.customer_id = ?`;
+        params.push(options.customer_id);
+      }
+      if (options.status) {
+        query += ` AND k.status = ?`;
+        params.push(options.status);
+      }
+      const result = await db
+        .prepare(`${query} ORDER BY k.created_at DESC LIMIT 200`)
+        .bind(...params)
+        .all();
+      return (result.results || []).map((row) => ({
+        ...mapRowToKycVerification(row),
+        customer_name: row.customer_name as string,
+      }));
+    },
+
+    async reviewKyc(
+      verificationId: string,
+      approved: boolean,
+      notes?: string,
+      agentId?: string
+    ): Promise<void> {
       const verification = await this.getKycVerification(verificationId);
       if (!verification) {
         throw Errors.validationError({
@@ -312,23 +412,26 @@ export function createComplianceService(db: D1Database): ComplianceService {
         });
       }
 
-      const now = new Date().toISOString();
-      const status = approved ? 'APPROVED' : 'REJECTED';
+      const now = (await getNow(db)).toISOString();
+      const decided = await db
+        .prepare(
+          `UPDATE kyc_verifications SET status = ?, review_notes = ?, reviewed_by = ?, updated_at = ?
+           WHERE id = ? AND status IN ('PENDING', 'MORE_INFO_NEEDED')`
+        )
+        .bind(approved ? 'APPROVED' : 'REJECTED', notes ?? null, agentId ?? null, now, verificationId)
+        .run();
+      if (decided.meta.changes === 0) {
+        throw Errors.validationError({
+          verification_id: [`Verification is already ${verification.status}`],
+        });
+      }
 
-      await db.batch([
-        db.prepare(
-          `UPDATE kyc_verifications SET status = ?, review_notes = ?, updated_at = ? WHERE id = ?`
-        ).bind(status, notes || null, now, verificationId),
-
-        // Update customer KYC status if approved
-        ...(approved
-          ? [
-              db.prepare(
-                `UPDATE customers SET kyc_status = 'VERIFIED', kyc_verified_at = ? WHERE id = ?`
-              ).bind(now, verification.customer_id),
-            ]
-          : []),
-      ]);
+      if (approved) {
+        await db
+          .prepare(`UPDATE customers SET kyc_status = 'VERIFIED', kyc_verified_at = ? WHERE id = ?`)
+          .bind(now, verification.customer_id)
+          .run();
+      }
     },
   };
 }

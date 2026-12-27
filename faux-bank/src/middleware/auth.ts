@@ -1,7 +1,8 @@
 import { Context, MiddlewareHandler, Next } from 'hono';
 import { Agent, AgentCapability } from '../types';
 import { createAgentService } from '../services/agents';
-import { Errors, errorResponse } from '../utils/errors';
+import { Errors, errorResponse, handleError } from '../utils/errors';
+import { enforceRequestRateLimit } from './rate-limit';
 
 /**
  * Authentication and Authorization Middleware
@@ -16,10 +17,14 @@ declare module 'hono' {
 }
 
 /**
- * Authenticate agent via Bearer token
+ * Authenticate agent via Bearer token, and count the request against the
+ * agent's rate limit
  */
 export function authMiddleware(): MiddlewareHandler {
   return async (c: Context, next: Next) => {
+    // Already done by an enclosing router
+    if (c.get('agent')) return next();
+
     const authHeader = c.req.header('Authorization');
 
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -37,6 +42,12 @@ export function authMiddleware(): MiddlewareHandler {
 
     if (agent.status !== 'ACTIVE') {
       return errorResponse(c, Errors.invalidCredentials({ reason: `Agent is ${agent.status.toLowerCase()}` }));
+    }
+
+    try {
+      await enforceRequestRateLimit(c, agent);
+    } catch (error) {
+      return errorResponse(c, handleError(error));
     }
 
     // Record activity
