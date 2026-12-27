@@ -33,12 +33,14 @@ export function accountScope(agent: Pick<Agent, 'account_patterns'> | null): Acc
         /^[A-Z*-]*$/.test(pattern) && pattern.replace(/\*/g, '').length <= ACCOUNT_ID_LENGTH
     );
 
+  // The inner SELECT renames json_each's columns, one of which is called id.
   // The bank is the other side of most entries and some of its accounts look
   // like customer ones, so a pattern such as CH-* must not match them.
   const bankAccounts = ALL_SYSTEM_ACCOUNT_IDS.map((id) => `'${id}'`).join(', ');
   const on = (column: string) =>
     globs.length
-      ? `(${column} NOT IN (${bankAccounts}) AND EXISTS (SELECT 1 FROM json_each(?) WHERE ${column} GLOB value))`
+      ? `(${column} NOT IN (${bankAccounts}) AND EXISTS (
+          SELECT 1 FROM (SELECT value AS scope_glob FROM json_each(?)) WHERE ${column} GLOB scope_glob))`
       : '0';
   return {
     on,
