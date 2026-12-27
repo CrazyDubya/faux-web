@@ -13,6 +13,7 @@ import { Errors } from '../utils/errors';
 import { isValidAccountId } from '../utils/account-id';
 import { getNow } from '../utils/clock';
 import { applyCursor, encodeCursor } from '../utils/cursor';
+import { AccountScope } from './account-scope';
 
 /**
  * Core Ledger Service
@@ -38,6 +39,12 @@ export interface LedgerService {
     accountId: string,
     options?: TransactionHistoryOptions
   ): Promise<{ transactions: Transaction[]; next_cursor?: string }>;
+  /** Newest first across all accounts, with the total matching the filters. */
+  listTransactions(options: ListTransactionsOptions): Promise<{
+    transactions: Transaction[];
+    total: number;
+    next_cursor?: string;
+  }>;
   validateFunds(accountId: string, amount: number): Promise<boolean>;
 }
 
@@ -46,6 +53,11 @@ export interface PostTransactionRequest {
   id?: string;
   /** Post even if the debit overdraws the account (bank-initiated entries). */
   allow_overdraft?: boolean;
+  /**
+   * SQL condition that must still hold when the entry is written, for state the
+   * caller read beforehand. If it does not, nothing in the batch is posted.
+   */
+  only_if?: PostingCondition;
   /** Timestamp override used by end-of-day jobs. */
   effective_at?: string;
   type: TransactionType;
@@ -61,6 +73,54 @@ export interface PostTransactionRequest {
   metadata?: Record<string, unknown>;
 }
 
+export interface ListTransactionsOptions {
+  scope: AccountScope;
+  /** Text found in the ID, memo, reference or either account. */
+  q?: string;
+  type?: TransactionType;
+  status?: TransactionStatus;
+  account_id?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface PostingCondition {
+  sql: string;
+  params: unknown[];
+}
+
+/**
+ * The amount to insert for an entry: the real one while every condition holds,
+ * otherwise zero. The table's CHECK (amount > 0) rejects zero, which rolls the
+ * whole batch back. Balances are read before the batch starts, so this is what
+ * stops two requests from both spending the same money.
+ */
+export function guardedAmount(
+  amount: number,
+  conditions: PostingCondition[]
+): { sql: string; params: unknown[] } {
+  if (conditions.length === 0) return { sql: '?', params: [amount] };
+  return {
+    sql: `CASE WHEN ${conditions.map((c) => `(${c.sql})`).join(' AND ')} THEN ? ELSE 0 END`,
+    params: [...conditions.flatMap((c) => c.params), amount],
+  };
+}
+
+/** Condition: the account can still cover an amount, overdraft included. */
+export function canCover(accountId: string, amount: number): PostingCondition {
+  return {
+    sql: `(SELECT balance_available + overdraft_limit FROM accounts WHERE id = ?) >= ?`,
+    params: [accountId, amount],
+  };
+}
+
+/** Whether a batch failed because a guarded amount came out as zero. */
+export function isGuardFailure(error: unknown): boolean {
+  return error instanceof Error && /CHECK constraint failed: amount\b/.test(error.message);
+}
+
 export interface TransactionHistoryOptions {
   from?: string;
   to?: string;
@@ -73,6 +133,29 @@ export interface TransactionHistoryOptions {
  * Create a ledger service instance
  */
 export function createLedgerService(db: D1Database): LedgerService {
+  /** Turn a constraint raised by a competing request into the error it means. */
+  async function explainFailure(requests: PostTransactionRequest[], error: unknown) {
+    if (error instanceof Error && error.message.includes('transactions.idempotency_key')) {
+      return Errors.duplicateTransaction(
+        requests.find((request) => request.idempotency_key)?.idempotency_key ?? ''
+      );
+    }
+    if (!isGuardFailure(error)) return error;
+
+    for (const request of requests) {
+      if (request.allow_overdraft) continue;
+      const row = await db
+        .prepare(`SELECT balance_available + overdraft_limit AS funds FROM accounts WHERE id = ?`)
+        .bind(request.debit_account)
+        .first();
+      const funds = (row?.funds as number) ?? 0;
+      if (funds < request.amount.value) {
+        return Errors.insufficientFunds(request.debit_account, funds, request.amount.value);
+      }
+    }
+    return Errors.conflict();
+  }
+
   return {
     async getAccount(accountId: string): Promise<Account | null> {
       if (!isValidAccountId(accountId)) {
@@ -206,6 +289,12 @@ export function createLedgerService(db: D1Database): LedgerService {
 
         const transactionId = request.id ?? generateUUID();
         const timestamp = request.effective_at ?? now;
+        const amount = guardedAmount(request.amount.value, [
+          ...(request.allow_overdraft
+            ? []
+            : [canCover(request.debit_account, request.amount.value)]),
+          ...(request.only_if ? [request.only_if] : []),
+        ]);
 
         statements.push(
           // Insert transaction record
@@ -215,14 +304,14 @@ export function createLedgerService(db: D1Database): LedgerService {
               amount, currency, reference, memo, idempotency_key,
               parent_transaction_id, agent_id, session_id, metadata,
               created_at, posted_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            ) VALUES (?, ?, ?, ?, ?, ${amount.sql}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           ).bind(
             transactionId,
             request.type,
             'POSTED',
             request.debit_account,
             request.credit_account,
-            request.amount.value,
+            ...amount.params,
             request.amount.currency,
             request.reference || null,
             request.memo || null,
@@ -275,7 +364,11 @@ export function createLedgerService(db: D1Database): LedgerService {
       }
 
       // A D1 batch is a single SQL transaction: every entry lands or none do
-      await db.batch([...statements, ...extraStatements]);
+      try {
+        await db.batch([...statements, ...extraStatements]);
+      } catch (error) {
+        throw await explainFailure(requests, error);
+      }
 
       return posted;
     },
@@ -344,6 +437,50 @@ export function createLedgerService(db: D1Database): LedgerService {
       }
 
       return { transactions, next_cursor };
+    },
+
+    async listTransactions(options: ListTransactionsOptions) {
+      const limit = Math.min(options.limit ?? 50, 200);
+      let where = `WHERE ${options.scope.any('debit_account_id', 'credit_account_id')}`;
+      const params: unknown[] = [...options.scope.params(2)];
+      const filter = (sql: string, ...values: unknown[]) => {
+        where += ` AND ${sql}`;
+        params.push(...values);
+      };
+      if (options.type) filter('type = ?', options.type);
+      if (options.status) filter('status = ?', options.status);
+      if (options.from) filter('created_at >= ?', options.from);
+      if (options.to) filter('created_at <= ?', options.to);
+      if (options.account_id) {
+        filter('(debit_account_id = ? OR credit_account_id = ?)', options.account_id, options.account_id);
+      }
+      if (options.q) {
+        filter(
+          `instr(lower(id || ' ' || COALESCE(memo, '') || ' ' || COALESCE(reference, '') || ' ' ||
+             debit_account_id || ' ' || credit_account_id), lower(?))`,
+          options.q
+        );
+      }
+
+      const count = await db
+        .prepare(`SELECT COUNT(*) AS n FROM transactions ${where}`)
+        .bind(...params)
+        .first();
+      let query = `SELECT * FROM transactions ${where}`;
+      if (options.cursor) query = applyCursor(query, params, options.cursor);
+      const result = await db
+        .prepare(`${query} ORDER BY created_at DESC, id DESC LIMIT ?`)
+        .bind(...params, limit + 1)
+        .all();
+
+      const transactions = (result.results || []).map(mapRowToTransaction);
+      const more = transactions.length > limit;
+      if (more) transactions.pop();
+      return {
+        transactions,
+        total: count!.n as number,
+        next_cursor: more ? encodeCursor(transactions[transactions.length - 1]) : undefined,
+      };
     },
 
     async validateFunds(accountId: string, amount: number): Promise<boolean> {

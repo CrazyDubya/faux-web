@@ -1,11 +1,15 @@
 import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
+import { z } from 'zod';
 import {
+  AccountStatus,
+  AccountTypeCode,
   CreateAccountRequest,
   UpdateAccountRequest,
   FreezeAccountRequest,
   formatAmount,
 } from '../types';
+import { accountScope } from '../services/account-scope';
 import { createAccountService } from '../services/accounts';
 import { createLedgerService } from '../services/ledger';
 import { requireCapability, requireAccountAccess } from '../middleware/auth';
@@ -46,6 +50,36 @@ accounts.post(
       };
 
       return c.json(response, 201);
+    } catch (error) {
+      return errorResponse(c, handleError(error));
+    }
+  }
+);
+
+const ListAccountsQuery = z.object({
+  q: z.string().max(64).optional(),
+  type: AccountTypeCode.optional(),
+  status: AccountStatus.optional(),
+  owner_id: z.string().max(64).optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  cursor: z.string().optional(),
+});
+
+/**
+ * GET /accounts - List customer accounts in the agent's scope
+ */
+accounts.get(
+  '/',
+  requireCapability('ACCOUNT_READ'),
+  zValidator('query', ListAccountsQuery),
+  async (c) => {
+    try {
+      return c.json(
+        await createAccountService(c.env.DB).listAccounts({
+          ...c.req.valid('query'),
+          scope: accountScope(c.get('agent')),
+        })
+      );
     } catch (error) {
       return errorResponse(c, handleError(error));
     }
@@ -187,6 +221,23 @@ accounts.post(
       await accountService.freezeAccount(accountId, request);
 
       return c.json({ success: true, status: 'FROZEN' });
+    } catch (error) {
+      return errorResponse(c, handleError(error));
+    }
+  }
+);
+
+/**
+ * POST /accounts/:accountId/unfreeze - Lift a freeze
+ */
+accounts.post(
+  '/:accountId/unfreeze',
+  requireCapability('ACCOUNT_WRITE'),
+  requireAccountAccess('accountId'),
+  async (c) => {
+    try {
+      await createAccountService(c.env.DB).unfreezeAccount(c.req.param('accountId'));
+      return c.json({ success: true, status: 'ACTIVE' });
     } catch (error) {
       return errorResponse(c, handleError(error));
     }

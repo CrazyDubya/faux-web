@@ -424,6 +424,7 @@ export const ERROR_CODES = {
   INTERNAL_ERROR: 'FB-9001',
   SERVICE_UNAVAILABLE: 'FB-9002',
   JOB_ALREADY_RUN: 'FB-9003',
+  CONFLICT: 'FB-9004',
 } as const;
 
 // =============================================================================

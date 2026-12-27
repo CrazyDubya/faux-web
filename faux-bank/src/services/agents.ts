@@ -33,7 +33,10 @@ export interface AgentService {
   getAgent(agentId: string): Promise<Agent | null>;
   getAgentByToken(token: string): Promise<Agent | null>;
   configureScope(agentId: string, request: AgentScopeRequest): Promise<void>;
+  listAgents(): Promise<Agent[]>;
   suspendAgent(agentId: string): Promise<void>;
+  /** Lift a suspension. Revocation is permanent. */
+  reactivateAgent(agentId: string): Promise<void>;
   revokeAgent(agentId: string): Promise<void>;
   checkCapability(agent: Agent, capability: AgentCapability): boolean;
   checkAccountAccess(agent: Agent, accountId: string): boolean;
@@ -184,9 +187,26 @@ export function createAgentService(db: D1Database): AgentService {
         .run();
     },
 
+    async listAgents(): Promise<Agent[]> {
+      const result = await db
+        .prepare(`SELECT * FROM agents ORDER BY created_at DESC, id LIMIT 500`)
+        .all();
+      return (result.results || []).map(mapRowToAgent);
+    },
+
+    async reactivateAgent(agentId: string): Promise<void> {
+      const result = await db
+        .prepare(`UPDATE agents SET status = 'ACTIVE' WHERE id = ? AND status = 'SUSPENDED'`)
+        .bind(agentId)
+        .run();
+      if (result.meta.changes === 0) {
+        throw Errors.validationError({ agent_id: ['Agent is not suspended'] });
+      }
+    },
+
     async suspendAgent(agentId: string): Promise<void> {
       await db
-        .prepare(`UPDATE agents SET status = 'SUSPENDED' WHERE id = ?`)
+        .prepare(`UPDATE agents SET status = 'SUSPENDED' WHERE id = ? AND status = 'ACTIVE'`)
         .bind(agentId)
         .run();
     },

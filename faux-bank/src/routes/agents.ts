@@ -86,6 +86,38 @@ agents.post(
 );
 
 /**
+ * GET /agents - List agents (ADMIN only)
+ */
+agents.get('/', authMiddleware(), async (c) => {
+  try {
+    if (c.get('agent').type !== 'ADMIN') {
+      throw Errors.insufficientPermissions('Only ADMIN agents can list agents');
+    }
+    return c.json({ agents: await createAgentService(c.env.DB).listAgents() });
+  } catch (error) {
+    return errorResponse(c, handleError(error));
+  }
+});
+
+/** GET /agents/me - The calling agent */
+agents.get('/me', authMiddleware(), (c) => c.json(c.get('agent')));
+
+/**
+ * POST /agents/:agentId/reactivate - Lift a suspension (ADMIN only)
+ */
+agents.post('/:agentId/reactivate', authMiddleware(), async (c) => {
+  try {
+    if (c.get('agent').type !== 'ADMIN') {
+      throw Errors.insufficientPermissions('Only ADMIN agents can reactivate agents');
+    }
+    await createAgentService(c.env.DB).reactivateAgent(c.req.param('agentId'));
+    return c.json({ success: true, status: 'ACTIVE' });
+  } catch (error) {
+    return errorResponse(c, handleError(error));
+  }
+});
+
+/**
  * GET /agents/:agentId - Get agent details
  * Requires authentication and ADMIN capability (or self)
  */

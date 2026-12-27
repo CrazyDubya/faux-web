@@ -563,7 +563,5 @@ describe('environment reset', () => {
     await bank.call('POST', '/testing/reset', { seed_scenario: 'FULL' });
     const demo = await bank.db.prepare(`SELECT id FROM accounts WHERE owner_id = 'CUST-DEMO-RETAIL' AND type = 'CH'`).first();
     await bank.call('GET', `/accounts/${demo!.id}`);
-    // The demo seed starts accounts with opening balances of their own.
-    await bank.call('POST', '/testing/reset', {});
   });
 });

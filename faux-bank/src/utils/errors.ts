@@ -403,6 +403,9 @@ export const Errors = {
       409,
       { job_name: jobName, business_date: businessDate }
     ),
+
+  conflict: (message: string = 'The record changed while this request was in progress; try again') =>
+    new FauxBankAPIError(ERROR_CODES.CONFLICT, message, 409),
 };
 
 /**

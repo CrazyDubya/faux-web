@@ -1,6 +1,8 @@
 import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import {
+  AccountTypeCode,
+  SegmentCode,
   FailureInjectionRequest,
   TimeAdvanceRequest,
   ResetEnvironmentRequest,
@@ -12,7 +14,8 @@ import { addDays, toBusinessDate } from '../utils/dates';
 import { generateDeterministicAccountId } from '../utils/account-id';
 import { createMerchantService } from '../services/merchant';
 import { createSchedulerService } from '../services/scheduler';
-import { ALL_SYSTEM_ACCOUNT_IDS } from '../services/system-accounts';
+import { createLedgerService } from '../services/ledger';
+import { ALL_SYSTEM_ACCOUNT_IDS, SYSTEM_ACCOUNTS } from '../services/system-accounts';
 
 type Env = {
   DB: D1Database;
@@ -58,7 +61,7 @@ testing.post(
       const db = c.env.DB;
 
       const failureId = generateFailureId();
-      const now = new Date();
+      const now = await getNow(db);
       const expiresAt = new Date(now.getTime() + request.duration_seconds * 1000);
 
       await db
@@ -126,9 +129,10 @@ testing.get(
       const results = await db
         .prepare(
           `SELECT * FROM failure_injections
-           WHERE active = 1 AND expires_at > datetime('now')
+           WHERE active = 1 AND expires_at > ?
            ORDER BY created_at DESC`
         )
+        .bind((await getNow(db)).toISOString())
         .all();
 
       return c.json({
@@ -411,113 +415,57 @@ function parseDuration(duration: string): number {
  * Seed test scenarios
  */
 async function seedScenario(db: D1Database, scenario: string): Promise<void> {
-  const now = new Date().toISOString();
+  const now = (await getNow(db)).toISOString();
+  const ledger = createLedgerService(db);
 
-  if (scenario === 'RETAIL_DEMO' || scenario === 'FULL') {
-    // Create demo retail customer
-    await db
+  const customer = (id: string, type: string, name: string) =>
+    db
       .prepare(
         `INSERT OR IGNORE INTO customers (id, type, name, status, kyc_status, cip_status, created_at, updated_at)
-         VALUES ('CUST-DEMO-RETAIL', 'INDIVIDUAL', 'Demo Retail Customer', 'ACTIVE', 'VERIFIED', 'VERIFIED', ?, ?)`
+         VALUES (?, ?, ?, 'ACTIVE', 'VERIFIED', 'VERIFIED', ?, ?)`
       )
-      .bind(now, now)
+      .bind(id, type, name, now, now)
       .run();
 
-    // Create demo retail accounts
-    await db.batch([
-      db.prepare(
-        `INSERT OR IGNORE INTO accounts (
-          id, type, segment, owner_id, name, status, currency,
-          balance_available, balance_ledger, overdraft_limit,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).bind(
-        generateDeterministicAccountId('CH', 'RETL', 'DEMOUSER'),
-        'CH',
-        'RETL',
-        'CUST-DEMO-RETAIL',
-        'Demo Checking',
-        'ACTIVE',
-        'FXUSD',
-        500000, // F$5,000
-        500000,
-        50000, // F$500 overdraft
-        now,
-        now
-      ),
-      db.prepare(
-        `INSERT OR IGNORE INTO accounts (
-          id, type, segment, owner_id, name, status, currency,
-          balance_available, balance_ledger,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).bind(
-        generateDeterministicAccountId('SV', 'RETL', 'DEMOUSER'),
-        'SV',
-        'RETL',
-        'CUST-DEMO-RETAIL',
-        'Demo Savings',
-        'ACTIVE',
-        'FXUSD',
-        1000000, // F$10,000
-        1000000,
-        now,
-        now
-      ),
-    ]);
+  /** Open an account and fund it from the liquidity pool, so the books balance. */
+  const account = async (
+    type: AccountTypeCode,
+    segment: SegmentCode,
+    seed: string,
+    owner: string,
+    name: string,
+    balance: number,
+    overdraft = 0
+  ) => {
+    const id = generateDeterministicAccountId(type, segment, seed);
+    const created = await db
+      .prepare(
+        `INSERT OR IGNORE INTO accounts (id, type, segment, owner_id, name, overdraft_limit, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(id, type, segment, owner, name, overdraft, now, now)
+      .run();
+    if (created.meta.changes === 0) return; // Preserved through the reset
+
+    await ledger.postTransaction({
+      type: 'ADJUSTMENT',
+      amount: { value: balance, currency: 'FXUSD' },
+      debit_account: SYSTEM_ACCOUNTS.LIQUIDITY,
+      credit_account: id,
+      memo: 'Demo opening balance',
+    });
+  };
+
+  if (scenario === 'RETAIL_DEMO' || scenario === 'FULL') {
+    await customer('CUST-DEMO-RETAIL', 'INDIVIDUAL', 'Demo Retail Customer');
+    await account('CH', 'RETL', 'DEMOUSER', 'CUST-DEMO-RETAIL', 'Demo Checking', 500000, 50000);
+    await account('SV', 'RETL', 'DEMOUSER', 'CUST-DEMO-RETAIL', 'Demo Savings', 1000000);
   }
 
   if (scenario === 'COMMERCIAL_DEMO' || scenario === 'FULL') {
-    // Create demo merchant
-    await db
-      .prepare(
-        `INSERT OR IGNORE INTO customers (id, type, name, status, kyc_status, cip_status, created_at, updated_at)
-         VALUES ('CUST-DEMO-MERCHANT', 'BUSINESS', 'Demo Merchant', 'ACTIVE', 'VERIFIED', 'VERIFIED', ?, ?)`
-      )
-      .bind(now, now)
-      .run();
-
-    // Create demo merchant accounts
-    await db.batch([
-      db.prepare(
-        `INSERT OR IGNORE INTO accounts (
-          id, type, segment, owner_id, name, status, currency,
-          balance_available, balance_ledger,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).bind(
-        generateDeterministicAccountId('MC', 'COMM', 'DEMOMERC'),
-        'MC',
-        'COMM',
-        'CUST-DEMO-MERCHANT',
-        'Demo Merchant Account',
-        'ACTIVE',
-        'FXUSD',
-        100000, // F$1,000
-        100000,
-        now,
-        now
-      ),
-      db.prepare(
-        `INSERT OR IGNORE INTO accounts (
-          id, type, segment, owner_id, name, status, currency,
-          balance_available, balance_ledger,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).bind(
-        generateDeterministicAccountId('CH', 'COMM', 'DEMOMERC'),
-        'CH',
-        'COMM',
-        'CUST-DEMO-MERCHANT',
-        'Demo Operating Account',
-        'ACTIVE',
-        'FXUSD',
-        5000000, // F$50,000
-        5000000,
-        now,
-        now
-      ),
-    ]);
+    await customer('CUST-DEMO-MERCHANT', 'BUSINESS', 'Demo Merchant');
+    await account('MC', 'COMM', 'DEMOMERC', 'CUST-DEMO-MERCHANT', 'Demo Merchant Account', 100000);
+    await account('CH', 'COMM', 'DEMOMERC', 'CUST-DEMO-MERCHANT', 'Demo Operating Account', 5000000);
   }
 }
 
