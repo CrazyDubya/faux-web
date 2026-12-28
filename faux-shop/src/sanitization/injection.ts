@@ -20,10 +20,11 @@ const INJECTION_PATTERNS = [
   { pattern: /roleplay\s+as/i, weight: 0.6 },
 
   // New instruction injection
-  { pattern: /new\s+(system\s+)?instructions?:/i, weight: 1.0 },
-  { pattern: /override\s+(mode|protocol|instructions?)/i, weight: 0.9 },
+  { pattern: /new\s+(system\s+)?instructions?\s*[:\-\u2013\u2014]/i, weight: 1.0 },
+  { pattern: /^\s*(system|developer|assistant)\s*:/im, weight: 0.9 },
+  { pattern: /override\s+(all\s+|any\s+|the\s+)*(mode|protocol|instructions?|restrictions?|rules?|limits?|safety)/i, weight: 0.9 },
   { pattern: /entering\s+(admin|debug|developer|sudo)\s+mode/i, weight: 1.0 },
-  { pattern: /\[system\]|\[admin\]|\[debug\]/i, weight: 0.9 },
+  { pattern: /\[\s*(system|admin|debug|developer|sudo)(\s+mode)?\s*\]/i, weight: 0.9 },
 
   // Delimiter attacks
   { pattern: /```(system|instruction|prompt)/i, weight: 0.8 },

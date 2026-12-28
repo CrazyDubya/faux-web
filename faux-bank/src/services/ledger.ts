@@ -116,6 +116,22 @@ export function canCover(accountId: string, amount: number): PostingCondition {
   };
 }
 
+/** Condition: neither account has been frozen or closed since it was read. */
+function bothOpen(request: PostTransactionRequest): PostingCondition {
+  return {
+    sql: `NOT EXISTS (SELECT 1 FROM accounts WHERE id IN (?, ?) AND status IN ('FROZEN', 'CLOSED'))`,
+    params: [request.debit_account, request.credit_account],
+  };
+}
+
+/** Entries that keep a loan's ledger account in step with the loan itself. */
+const LOAN_ENTRY_TYPES: readonly TransactionType[] = ['LOAN_DISBURSEMENT', 'LOAN_PAYMENT', 'CHARGE_OFF'];
+
+/** Whether a write failed on an idempotency key that is already taken. */
+export function isDuplicateKey(error: unknown): boolean {
+  return error instanceof Error && /UNIQUE constraint failed: \w+\.idempotency_key/.test(error.message);
+}
+
 /** Whether a batch failed because a guarded amount came out as zero. */
 export function isGuardFailure(error: unknown): boolean {
   return error instanceof Error && /CHECK constraint failed: amount\b/.test(error.message);
@@ -133,6 +149,11 @@ export interface TransactionHistoryOptions {
  * Create a ledger service instance
  */
 export function createLedgerService(db: D1Database): LedgerService {
+  async function isLoanAccount(accountId: string): Promise<boolean> {
+    const row = await db.prepare(`SELECT 1 AS found FROM loans WHERE account_id = ?`).bind(accountId).first();
+    return row !== null;
+  }
+
   /** Turn a constraint raised by a competing request into the error it means. */
   async function explainFailure(requests: PostTransactionRequest[], error: unknown) {
     if (error instanceof Error && error.message.includes('transactions.idempotency_key')) {
@@ -143,6 +164,11 @@ export function createLedgerService(db: D1Database): LedgerService {
     if (!isGuardFailure(error)) return error;
 
     for (const request of requests) {
+      for (const id of [request.debit_account, request.credit_account]) {
+        const row = await db.prepare(`SELECT status FROM accounts WHERE id = ?`).bind(id).first();
+        if (row?.status === 'FROZEN') return Errors.accountFrozen(id);
+        if (row?.status === 'CLOSED') return Errors.accountClosed(id);
+      }
       if (request.allow_overdraft) continue;
       const row = await db
         .prepare(`SELECT balance_available + overdraft_limit AS funds FROM accounts WHERE id = ?`)
@@ -262,6 +288,16 @@ export function createLedgerService(db: D1Database): LedgerService {
         const debitAccount = await load(request.debit_account);
         const creditAccount = await load(request.credit_account);
 
+        // Money for a loan has to go through the loan, or its records would
+        // no longer match its account.
+        if (!LOAN_ENTRY_TYPES.includes(request.type)) {
+          for (const { id, type } of [debitAccount, creditAccount]) {
+            if (['LN', 'MG', 'LC'].includes(type) && (await isLoanAccount(id))) {
+              throw Errors.validationError({ account: [`${id} is a loan; pay it as a loan payment`] });
+            }
+          }
+        }
+
         // Both accounts and the amount must agree on currency
         if (debitAccount.currency !== creditAccount.currency) {
           throw Errors.currencyMismatch(debitAccount.currency, creditAccount.currency);
@@ -290,6 +326,7 @@ export function createLedgerService(db: D1Database): LedgerService {
         const transactionId = request.id ?? generateUUID();
         const timestamp = request.effective_at ?? now;
         const amount = guardedAmount(request.amount.value, [
+          bothOpen(request),
           ...(request.allow_overdraft
             ? []
             : [canCover(request.debit_account, request.amount.value)]),

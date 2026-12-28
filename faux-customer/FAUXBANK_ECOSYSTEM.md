@@ -1,5 +1,8 @@
 # fauxBank Ecosystem Documentation
 
+> The API examples below predate the bank in this repository and differ from it in endpoints and field names.
+> `src/clients/fauxbank.ts` is tested against the real bank; see also [its README](../faux-bank/README.md).
+
 ## Overview
 
 **fauxBank** is an autonomous banking simulation platform that serves as the economic backbone for testing agentic e-commerce systems. It provides complete, manipulation-resistant banking services using obviously-fake alpha-character account identifiers.

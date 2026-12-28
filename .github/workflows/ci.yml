@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bank:
+    name: faux-bank API
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: faux-bank
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: faux-bank/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npx vitest run --silent=true
+      - name: Apply the migration to a fresh local D1
+        run: node tests/account-id-migration.mjs
+      - name: Bundle for deployment
+        run: npx wrangler deploy --dry-run
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+
+  console:
+    name: faux-bank console
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: faux-bank/frontend
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: faux-bank/frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+
+  shop:
+    name: faux-shop
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: faux-shop
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: faux-shop/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npx vitest run --silent=true
+
+  customer:
+    name: faux-customer
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            faux-bank/package-lock.json
+            faux-customer/package-lock.json
+      # The bank client is tested against the real bank.
+      - run: npm ci
+        working-directory: faux-bank
+      - run: npm ci
+        working-directory: faux-customer
+      - run: npm run typecheck
+        working-directory: faux-customer
+      - run: npm run build
+        working-directory: faux-customer
+      - run: npx vitest run --silent=true
+        working-directory: faux-customer

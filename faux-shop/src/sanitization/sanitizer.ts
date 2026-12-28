@@ -2,7 +2,12 @@
 import type { WorkflowType } from '../types';
 import type { SanitizationResult, SanitizationFlags, SanitizationStage, DetectedClaim } from './types';
 import { createEmptyFlags } from './types';
-import { validateBytes, filterDangerousUnicode, normalizeUnicode } from './unicode';
+import {
+  validateBytes,
+  filterDangerousUnicode,
+  normalizeUnicode,
+  withoutZeroWidthSpaces,
+} from './unicode';
 import { detectInjection, detectManipulation, calculateRiskScore } from './injection';
 import { checkContentPolicy, sanitizeForGeneration } from './content-policy';
 
@@ -30,6 +35,10 @@ export class Sanitizer {
     }
 
     let content = input;
+    // The same text read the other way, for detection only
+    const joined = normalizeUnicode(
+      filterDangerousUnicode(withoutZeroWidthSpaces(input), createEmptyFlags()).output
+    ).output;
 
     // Stage 1: Byte validation
     const byteValidation = validateBytes(content);
@@ -64,7 +73,10 @@ export class Sanitizer {
     stages.push(structuralStage.stage);
 
     // Stage 5: Injection detection
-    const injectionScore = detectInjection(content, flags);
+    const injectionScore = Math.max(
+      detectInjection(content, flags),
+      detectInjection(joined, flags)
+    );
     stages.push({
       name: 'injection_detection',
       applied: true,
@@ -74,11 +86,14 @@ export class Sanitizer {
 
     // Stage 6: Manipulation detection and claim extraction
     const detectedClaims = detectManipulation(content, flags);
+    if (joined !== content) detectManipulation(joined, flags);
     claims.push(...detectedClaims);
 
     // Stage 7: Content policy check (especially for generation)
     if (workflow === 'generation') {
       const policyCheck = checkContentPolicy(content, workflow, flags);
+      const joinedCheck = checkContentPolicy(joined, workflow, flags);
+      if (policyCheck.allowed && !joinedCheck.allowed) Object.assign(policyCheck, joinedCheck);
       stages.push(policyCheck.stage);
 
       if (!policyCheck.allowed) {

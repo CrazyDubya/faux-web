@@ -27,9 +27,10 @@ new_classes = ["AccountLedger"]
 [triggers]
 crons = ["5 0 * * *"]
 
-# Environment variables
+# Environment variables. Only "development" opens agent registration and the
+# testing endpoints to anyone, so it is set by `npm run dev`, never here.
 [vars]
-ENVIRONMENT = "development"
+ENVIRONMENT = "production"
 MAX_SINGLE_TRANSACTION = "10000000"
 MAX_DAILY_AGGREGATE = "100000000"
 

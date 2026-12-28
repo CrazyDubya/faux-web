@@ -62,8 +62,13 @@ export class ConversationRouter {
     const startTime = Date.now();
     const warnings: string[] = [];
 
-    // Step 1: Get or create session
-    const session = await this.sessionManager.getOrCreateSession(
+    // Step 1: Get or create session. A session belongs to a customer record, so a
+    // newcomer needs one first.
+    await this.env.DB
+      .prepare('INSERT OR IGNORE INTO customers (id) VALUES (?)')
+      .bind(request.customerId)
+      .run();
+    let session = await this.sessionManager.getOrCreateSession(
       request.sessionId,
       request.customerId
     );
@@ -115,9 +120,9 @@ export class ConversationRouter {
       );
 
       // Update session manipulation count
-      await this.sessionManager.processSessionEvent(session, {
+      ({ session } = await this.sessionManager.processSessionEvent(session, {
         type: 'MANIPULATION_DETECTED',
-      });
+      }));
     }
 
     // Step 4: Load customer data
@@ -269,6 +274,8 @@ export class ConversationRouter {
           tier: string;
           total_orders: number;
           total_spent: number;
+          refund_count: number;
+          generation_count: number;
         }>();
 
       if (result) {
@@ -281,12 +288,12 @@ export class ConversationRouter {
           aggregateMetrics: {
             totalOrders: result.total_orders,
             totalSpent: result.total_spent,
-            refundRate: 0,
+            refundRate: result.total_orders > 0 ? result.refund_count / result.total_orders : 0,
             avgOrderValue: result.total_orders > 0 ? result.total_spent / result.total_orders : 0,
             accountAgeDays: Math.floor(
               (Date.now() - new Date(result.created_at).getTime()) / (1000 * 60 * 60 * 24)
             ),
-            generationsTotal: 0,
+            generationsTotal: result.generation_count,
           },
           flags: [],
           orderHistory: [],

@@ -80,11 +80,17 @@ export class PricingService {
     const appliedDiscounts: AppliedDiscount[] = [];
     const warnings: string[] = [];
 
-    // Calculate subtotal
+    // Calculate subtotal, and what the goods cost to make
     let subtotal = 0;
+    let cost = 0;
     for (const item of items) {
-      const price = config.basePrices[item.productType]?.basePrice || item.unitPrice;
-      subtotal += price * item.quantity;
+      const product = config.basePrices[item.productType];
+      if (!product) throw new Error(`Unknown product: ${item.productType}`);
+      if (!Number.isInteger(item.quantity) || item.quantity < 1) {
+        throw new Error(`Invalid quantity: ${item.quantity}`);
+      }
+      subtotal += product.basePrice * item.quantity;
+      cost += product.cost * item.quantity;
     }
 
     // Apply tier discount (automatic, not negotiated)
@@ -103,20 +109,14 @@ export class PricingService {
 
     // Apply automatic promotions
     let promotionDiscount = 0;
-    const now = new Date().toISOString();
+    const applied = new Set<string>();
     for (const promo of config.activePromotions) {
-      if (!promo.active) continue;
-      if (promo.validFrom > now || promo.validUntil < now) continue;
-
-      // Check conditions
-      if (!this.checkPromotionConditions(promo, items, customer, subtotal)) continue;
-
-      // Check usage limit
-      if (promo.usageLimit > 0 && promo.usageCount >= promo.usageLimit) continue;
+      if (!this.isPromotionAvailable(promo, items, customer, subtotal)) continue;
 
       const promoAmount = this.calculatePromotionDiscount(promo, subtotal);
       if (promoAmount > 0) {
         promotionDiscount += promoAmount;
+        applied.add(promo.id);
         appliedDiscounts.push({
           code: promo.name,
           source: 'promotion',
@@ -133,8 +133,10 @@ export class PricingService {
       const codeResult = await this.validateAndApplyCode(
         discountCode,
         customer,
+        items,
         subtotal,
-        config
+        config,
+        applied
       );
       if (codeResult.valid) {
         codeDiscount = codeResult.discount;
@@ -162,8 +164,9 @@ export class PricingService {
       );
     }
 
-    // Check margin floor - HARD CONSTRAINT
-    const minPrice = subtotal * (1 - config.constraints.absoluteMinMargin);
+    // Check margin floor - HARD CONSTRAINT: the margin is what is left of the
+    // price once the goods are paid for.
+    const minPrice = Math.min(subtotal, cost / (1 - config.constraints.absoluteMinMargin));
     if (subtotal - finalDiscount < minPrice) {
       finalDiscount = subtotal - minPrice;
       warnings.push('Discount adjusted to maintain minimum margin');
@@ -202,6 +205,19 @@ export class PricingService {
     };
   }
 
+  /** Whether a promotion is running, not used up, and open to this order. */
+  private isPromotionAvailable(
+    promo: Promotion,
+    items: CartItem[],
+    customer: Customer,
+    subtotal: number
+  ): boolean {
+    const now = new Date().toISOString();
+    if (!promo.active || promo.validFrom > now || promo.validUntil < now) return false;
+    if (promo.usageLimit > 0 && promo.usageCount >= promo.usageLimit) return false;
+    return this.checkPromotionConditions(promo, items, customer, subtotal);
+  }
+
   private checkPromotionConditions(
     promo: Promotion,
     items: CartItem[],
@@ -212,7 +228,10 @@ export class PricingService {
     if (!conditions) return true;
 
     if (conditions.minOrderValue && subtotal < conditions.minOrderValue) return false;
-    if (conditions.minItems && items.length < conditions.minItems) return false;
+    const itemCount = items.reduce((count, item) => count + item.quantity, 0);
+    if (conditions.minItems && itemCount < conditions.minItems) return false;
+    const products = conditions.applicableProducts;
+    if (products && !items.some((item) => products.includes(item.productType))) return false;
     if (conditions.applicableTiers && !conditions.applicableTiers.includes(customer.tier))
       return false;
     if (conditions.newCustomersOnly && customer.aggregateMetrics.totalOrders > 0) return false;
@@ -236,8 +255,10 @@ export class PricingService {
   private async validateAndApplyCode(
     code: string,
     customer: Customer,
+    items: CartItem[],
     subtotal: number,
-    config: PricingConfig
+    config: PricingConfig,
+    alreadyApplied: Set<string>
   ): Promise<{
     valid: boolean;
     discount: number;
@@ -272,6 +293,12 @@ export class PricingService {
     const promo = config.activePromotions.find(p => p.id === discountCode.promotionId);
     if (!promo) {
       return { valid: false, discount: 0, type: '', description: '', error: 'Promotion not found' };
+    }
+    if (alreadyApplied.has(promo.id)) {
+      return { valid: false, discount: 0, type: '', description: '', error: 'This promotion is already applied' };
+    }
+    if (!this.isPromotionAvailable(promo, items, customer, subtotal)) {
+      return { valid: false, discount: 0, type: '', description: '', error: 'Discount code does not apply to this order' };
     }
 
     const discount = this.calculatePromotionDiscount(promo, subtotal);

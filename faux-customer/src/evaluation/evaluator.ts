@@ -8,7 +8,6 @@ import Anthropic from '@anthropic-ai/sdk';
 import type {
   SimulationResult,
   EvaluationScores,
-  Conversation,
   PersonaConfig,
 } from '../types/index.js';
 import { getPersonaById } from '../personas/index.js';

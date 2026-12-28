@@ -37,6 +37,24 @@ export type AccountStatus = z.infer<typeof AccountStatus>;
 export const CurrencyCode = z.enum(['FXUSD', 'FXEUR', 'FXGBP']);
 export type CurrencyCode = z.infer<typeof CurrencyCode>;
 
+/** A calendar date that exists, as YYYY-MM-DD. */
+export const BusinessDateString = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD')
+  .refine((date) => {
+    const parsed = new Date(`${date}T00:00:00.000Z`);
+    return !Number.isNaN(parsed.getTime()) && parsed.toISOString().startsWith(date);
+  }, 'No such date');
+
+/** Marks the idempotency keys of entries the bank posts on its own account. */
+export const SYSTEM_KEY_PREFIX = 'system:';
+
+export const IdempotencyKey = z
+  .string()
+  .min(1)
+  .max(128)
+  .refine((key) => !key.startsWith(SYSTEM_KEY_PREFIX), `Keys starting with ${SYSTEM_KEY_PREFIX} are reserved`);
+
 // Account ID pattern: XX-XXXX-XXXXXXXX-XX (all alpha)
 export const AccountIdPattern = /^[A-Z]{2}-[A-Z]{4}-[A-Z]{8}-[A-Z]{2}$/;
 export const AccountId = z.string().regex(AccountIdPattern, 'Invalid account ID format. Must be: XX-XXXX-XXXXXXXX-XX (all uppercase letters)');
@@ -370,6 +388,7 @@ export const ERROR_CODES = {
   INVALID_CREDENTIALS: 'FB-1001',
   TOKEN_EXPIRED: 'FB-1002',
   INSUFFICIENT_PERMISSIONS: 'FB-1003',
+  AGENT_NOT_FOUND: 'FB-1004',
 
   // ACCOUNT (2xxx)
   ACCOUNT_NOT_FOUND: 'FB-2001',
@@ -457,7 +476,7 @@ export const CreateTransactionRequest = z.object({
   credit_account: AccountId,
   reference: z.string().optional(),
   memo: z.string().max(255).optional(),
-  idempotency_key: z.string().optional(),
+  idempotency_key: IdempotencyKey.optional(),
 });
 export type CreateTransactionRequest = z.infer<typeof CreateTransactionRequest>;
 
@@ -467,7 +486,7 @@ export const CashTransactionRequest = z.object({
   type: z.enum(['DEPOSIT', 'WITHDRAWAL']),
   amount: Amount,
   memo: z.string().max(255).optional(),
-  idempotency_key: z.string().max(128).optional(),
+  idempotency_key: IdempotencyKey.optional(),
 });
 export type CashTransactionRequest = z.infer<typeof CashTransactionRequest>;
 
@@ -572,7 +591,7 @@ export const FailureInjectionRequest = z.object({
   network: z.enum(['FAUXVISA', 'FAUXMASTER', 'FAUXACH', 'FAUXWIRE']),
   failure_type: z.enum(['DECLINED', 'TIMEOUT', 'NETWORK_ERROR', 'DUPLICATE_DETECTED']),
   probability: z.number().min(0).max(1).default(0.1),
-  duration_seconds: z.number().int().positive().default(3600),
+  duration_seconds: z.number().int().positive().max(31_536_000).default(3600),
   filter: z.object({
     merchant_category: z.string().optional(),
     amount_above: z.number().int().optional(),

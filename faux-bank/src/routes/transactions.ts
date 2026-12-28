@@ -12,7 +12,7 @@ import {
 import { createCustomerService } from '../services/customers';
 import { createLedgerService } from '../services/ledger';
 import { requireCapability, requireAccountAccess, validateTransactionAccess } from '../middleware/auth';
-import { SYSTEM_ACCOUNTS } from '../services/system-accounts';
+import { isSystemAccount, SYSTEM_ACCOUNTS } from '../services/system-accounts';
 import { assertAccountAccess, withMovementLimits } from './helpers';
 import { accountScope } from '../services/account-scope';
 import { Errors, errorResponse, handleError } from '../utils/errors';
@@ -37,27 +37,24 @@ transactions.post(
       const request = c.req.valid('json');
       const agentId = c.get('agentId');
 
-      // SECURITY FIX: Validate agent has access to the transaction accounts
-      const hasAccess = await validateTransactionAccess(
-        c,
-        request.debit_account,
-        request.credit_account
-      );
-      if (!hasAccess) {
-        return errorResponse(c, Errors.insufficientPermissions(
-          'Agent does not have access to the specified accounts'
-        ));
-      }
+      // Anyone may be paid, but only an account in scope may pay.
+      assertAccountAccess(c, request.debit_account);
 
-      // Fees and adjustments are the bank's own entries and always allowed.
-      if (request.type === 'TRANSFER' || request.type === 'PAYMENT') {
+      // The bank's own money, and fees and adjustments, are for its administrators.
+      const isAdmin = c.get('agent').type === 'ADMIN';
+      if (!isAdmin && isSystemAccount(request.debit_account)) {
+        throw Errors.bankRecord(request.debit_account);
+      }
+      if (request.type === 'FEE' || request.type === 'ADJUSTMENT') {
+        if (!isAdmin) throw Errors.insufficientPermissions(`${request.type} transactions`);
+      } else {
         const payer = await createLedgerService(c.env.DB).getAccount(request.debit_account);
         if (payer && (await createCustomerService(c.env.DB).isBarred(payer.owner_id))) {
           throw Errors.transactionBlocked('The paying customer may not move money');
         }
       }
 
-      const transaction = await withMovementLimits(c, request.amount.value, () =>
+      const transaction = await withMovementLimits(c, request.type, request.amount.value, () =>
         createLedgerService(c.env.DB).postTransaction({ ...request, agent_id: agentId })
       );
 
@@ -94,7 +91,7 @@ transactions.post(
         await createCustomerService(c.env.DB).assertCanTransact(account.owner_id);
       }
 
-      const transaction = await withMovementLimits(c, request.amount.value, () =>
+      const transaction = await withMovementLimits(c, request.type, request.amount.value, () =>
         createLedgerService(c.env.DB).postTransaction({
           type: request.type,
           amount: request.amount,

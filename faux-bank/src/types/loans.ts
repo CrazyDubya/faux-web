@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { AccountId, Amount } from './core';
+import { AccountId, Amount, BusinessDateString, IdempotencyKey } from './core';
 
 // =============================================================================
 // LOAN SERVICING
@@ -208,7 +208,7 @@ export const OriginateLoanRequest = z.object({
   payment_day: z.number().int().min(1).max(28).default(1),
   /** Account the loan proceeds are disbursed into. */
   disbursement_account_id: AccountId.optional(),
-  first_payment_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  first_payment_date: BusinessDateString.optional(),
   escrow: z
     .object({
       annual_tax: z.number().int().nonnegative().default(0),
@@ -226,13 +226,13 @@ export const LoanPaymentRequest = z.object({
   /** Apply the entire payment to principal, bypassing the waterfall. */
   principal_only: z.boolean().default(false),
   reference: z.string().max(64).optional(),
-  idempotency_key: z.string().max(128).optional(),
+  idempotency_key: IdempotencyKey.optional(),
 });
 export type LoanPaymentRequest = z.infer<typeof LoanPaymentRequest>;
 
 export const PayoffQuoteRequest = z.object({
   /** Date the payoff funds will be received; defaults to ten days out. */
-  payoff_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  payoff_date: BusinessDateString.optional(),
 });
 export type PayoffQuoteRequest = z.infer<typeof PayoffQuoteRequest>;
 

@@ -16,7 +16,10 @@ function d1(db: DatabaseSync): any {
     bind: (...p: unknown[]) => stmt(sql, p),
     first: async () => (db.prepare(sql).get(...(params as any[])) as any) ?? null,
     all: async () => ({ results: db.prepare(sql).all(...(params as any[])) }),
-    run: async () => { db.prepare(sql).run(...(params as any[])); return { success: true }; },
+    run: async () => {
+      const { changes } = db.prepare(sql).run(...(params as any[]));
+      return { success: true, meta: { changes: Number(changes) } };
+    },
     _run: () => db.prepare(sql).run(...(params as any[])),
   });
   return {

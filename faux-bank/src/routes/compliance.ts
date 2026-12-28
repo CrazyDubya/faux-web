@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Context, Hono } from 'hono';
 import { zValidator } from '../middleware/validate';
 import { z } from 'zod';
 import {
@@ -9,7 +9,9 @@ import {
   formatAmount,
 } from '../types';
 import { createComplianceService } from '../services/compliance';
-import { requireCapability } from '../middleware/auth';
+import { createLedgerService } from '../services/ledger';
+import { accountScope } from '../services/account-scope';
+import { requireCapability, validateTransactionAccess } from '../middleware/auth';
 import { Errors, errorResponse, handleError } from '../utils/errors';
 
 type Env = {
@@ -18,6 +20,20 @@ type Env = {
 };
 
 const compliance = new Hono<{ Bindings: Env }>();
+
+/** Throw if a payment touched no account in the agent's scope. */
+async function assertPaymentAccess(c: Context, transactionId: string): Promise<void> {
+  const payment = await createLedgerService(c.env.DB).getTransaction(transactionId);
+  if (payment && !(await validateTransactionAccess(c, payment.debit_account, payment.credit_account))) {
+    throw Errors.insufficientPermissions('Agent does not have access to this transaction');
+  }
+}
+
+/** As above, for the payment a dispute is about. */
+async function assertDisputeAccess(c: Context, disputeId: string): Promise<void> {
+  const dispute = await createComplianceService(c.env.DB).getDispute(disputeId);
+  if (dispute) await assertPaymentAccess(c, dispute.transaction_id);
+}
 
 // ============ KYC ENDPOINTS ============
 
@@ -129,6 +145,7 @@ compliance.post(
       const request = c.req.valid('json');
       const complianceService = createComplianceService(c.env.DB);
 
+      await assertPaymentAccess(c, request.transaction_id);
       const result = await complianceService.openDispute(request, c.get('agentId'));
 
       return c.json({
@@ -156,6 +173,7 @@ compliance.get(
       const disputeId = c.req.param('disputeId');
       const complianceService = createComplianceService(c.env.DB);
 
+      await assertDisputeAccess(c, disputeId);
       const dispute = await complianceService.getDispute(disputeId);
 
       if (!dispute) {
@@ -194,7 +212,10 @@ compliance.get(
       const query = c.req.valid('query');
       const complianceService = createComplianceService(c.env.DB);
 
-      const disputes = await complianceService.listDisputes(query);
+      const disputes = await complianceService.listDisputes({
+        ...query,
+        scope: accountScope(c.get('agent')),
+      });
 
       return c.json({
         disputes: disputes.map(d => ({
@@ -234,6 +255,7 @@ compliance.post(
       const evidence = c.req.valid('json');
       const complianceService = createComplianceService(c.env.DB);
 
+      await assertDisputeAccess(c, disputeId);
       await complianceService.submitEvidence(disputeId, evidence);
 
       return c.json({ success: true, status: 'UNDER_REVIEW' });
@@ -257,6 +279,7 @@ compliance.post(
     try {
       const { resolution, notes } = c.req.valid('json');
       const id = c.req.param('disputeId');
+      await assertDisputeAccess(c, id);
       await createComplianceService(c.env.DB).resolveDispute(id, resolution, notes, c.get('agentId'));
       return c.json({ success: true, status: `RESOLVED_${resolution}` });
     } catch (error) {

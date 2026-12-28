@@ -12,10 +12,11 @@ import {
   ReturnAchTransferRequest,
   WireStatus,
 } from '../types';
+import { accountScope } from '../services/account-scope';
 import { createTransferService } from '../services/transfers';
 import { requireCapability } from '../middleware/auth';
 import { Errors, errorResponse, handleError } from '../utils/errors';
-import { assertAccountAccess, withMovementLimits, canAccessAccount, Env } from './helpers';
+import { assertAccountAccess, assertTransactionType, withMovementLimits, Env } from './helpers';
 
 const transfers = new Hono<{ Bindings: Env }>();
 transfers.onError((error, c) => errorResponse(c, handleError(error)));
@@ -45,7 +46,8 @@ transfers.post(
     const request = c.req.valid('json');
     assertAccountAccess(c, request.account_id);
     const service = createTransferService(c.env.DB);
-    return c.json(await withMovementLimits(c, request.amount.value, () =>
+    const type = request.direction === 'CREDIT' ? 'ACH_CREDIT' : 'ACH_DEBIT';
+    return c.json(await withMovementLimits(c, type, request.amount.value, () =>
         service.createAchTransfer(request, c.get('agentId'))
       ), 201);
   }
@@ -65,8 +67,11 @@ transfers.get(
     })
   ),
   async (c) => {
-    const found = await createTransferService(c.env.DB).listAchTransfers(c.req.valid('query'));
-    return c.json({ transfers: found.filter((t) => canAccessAccount(c, t.account_id)) });
+    const found = await createTransferService(c.env.DB).listAchTransfers({
+      ...c.req.valid('query'),
+      scope: accountScope(c.get('agent')),
+    });
+    return c.json({ transfers: found });
   }
 );
 
@@ -97,6 +102,7 @@ transfers.post(
   zValidator('json', ReturnAchTransferRequest),
   async (c) => {
     const transfer = await loadAch(c, c.req.param('transferId'));
+    assertTransactionType(c, 'ACH_RETURN');
     const service = createTransferService(c.env.DB);
     return c.json(
       await service.returnAchTransfer(transfer.id, c.req.valid('json'), c.get('agentId'))
@@ -113,7 +119,7 @@ transfers.post(
     const request = c.req.valid('json');
     assertAccountAccess(c, request.account_id);
     const service = createTransferService(c.env.DB);
-    const wire = await withMovementLimits(c, request.amount.value, () =>
+    const wire = await withMovementLimits(c, 'WIRE_OUT', request.amount.value, () =>
         service.createWireTransfer(request, c.get('agentId'))
       );
     return c.json(wire, wire.status === 'SCREENING' ? 202 : 201);
@@ -129,8 +135,11 @@ transfers.get(
     z.object({ account_id: z.string().optional(), status: WireStatus.optional(), limit })
   ),
   async (c) => {
-    const found = await createTransferService(c.env.DB).listWireTransfers(c.req.valid('query'));
-    return c.json({ transfers: found.filter((t) => canAccessAccount(c, t.account_id)) });
+    const found = await createTransferService(c.env.DB).listWireTransfers({
+      ...c.req.valid('query'),
+      scope: accountScope(c.get('agent')),
+    });
+    return c.json({ transfers: found });
   }
 );
 
@@ -142,7 +151,15 @@ transfers.get('/wire/:wireId', requireCapability('TRANSFER_READ'), async (c) =>
 /** POST /transfers/wire/:wireId/release - Release once screening is cleared */
 transfers.post('/wire/:wireId/release', requireCapability('WIRE_ORIGINATE'), async (c) => {
   const wire = await loadWire(c, c.req.param('wireId'));
-  return c.json(await createTransferService(c.env.DB).releaseWire(wire.id, c.get('agentId')));
+  const release = () =>
+    createTransferService(c.env.DB).releaseWire(wire.id, c.get('agentId'));
+  // One held for screening counted toward the limits when it was requested. One
+  // left pending by a network failure was given back, so it counts now.
+  if (wire.status === 'PENDING') {
+    return c.json(await withMovementLimits(c, 'WIRE_OUT', wire.amount.value, release));
+  }
+  assertTransactionType(c, 'WIRE_OUT');
+  return c.json(await release());
 });
 
 /** POST /transfers/wire/:wireId/reject - Refuse a held wire */
@@ -164,6 +181,7 @@ transfers.post(
   zValidator('json', RecallWireRequest),
   async (c) => {
     const wire = await loadWire(c, c.req.param('wireId'));
+    assertTransactionType(c, 'WIRE_RETURN');
     const service = createTransferService(c.env.DB);
     return c.json(await service.recallWire(wire.id, c.req.valid('json'), c.get('agentId')));
   }

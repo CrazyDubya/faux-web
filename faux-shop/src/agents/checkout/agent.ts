@@ -102,6 +102,10 @@ export class CheckoutAgent extends BaseAgent {
         totalOrders: context.customer.totalOrders,
         totalSpent: context.customer.totalSpent,
         refundRate: context.customer.refundRate,
+        avgOrderValue:
+          context.customer.totalOrders > 0
+            ? context.customer.totalSpent / context.customer.totalOrders
+            : 0,
         accountAgeDays: context.customer.accountAgeDays,
         generationsTotal: 0,
       },

@@ -13,7 +13,8 @@ import { getNow } from '../utils/clock';
 import { createLedgerService } from './ledger';
 import { AccountScope } from './account-scope';
 import { applyCursor, encodeCursor } from '../utils/cursor';
-import { FX_POSITION_ACCOUNTS, SYSTEM_ACCOUNTS } from './system-accounts';
+import { createCustomerService } from './customers';
+import { FX_POSITION_ACCOUNTS, isSystemAccount, SYSTEM_ACCOUNTS } from './system-accounts';
 
 /**
  * Account Service
@@ -58,6 +59,14 @@ export function createAccountService(db: D1Database): AccountService {
         throw Errors.validationError({
           type_segment: [`Invalid combination: ${request.type} cannot be in segment ${request.segment}`],
         });
+      }
+
+      const customers = createCustomerService(db);
+      const owner = await customers.getCustomer(request.owner_id);
+      if (!owner) throw Errors.customerNotFound(request.owner_id);
+      if (owner.type === 'SYSTEM') throw Errors.bankRecord(owner.id);
+      if (await customers.isBarred(owner.id)) {
+        throw Errors.transactionBlocked('This customer may not open accounts');
       }
 
       // Generate account ID
@@ -140,6 +149,7 @@ export function createAccountService(db: D1Database): AccountService {
         throw Errors.accountNotFound(accountId);
       }
 
+      if (isSystemAccount(accountId)) throw Errors.bankRecord(accountId);
       if (account.status === 'CLOSED') {
         throw Errors.accountClosed(accountId);
       }
@@ -191,6 +201,7 @@ export function createAccountService(db: D1Database): AccountService {
         throw Errors.accountNotFound(accountId);
       }
 
+      if (isSystemAccount(accountId)) throw Errors.bankRecord(accountId);
       if (account.status === 'CLOSED') {
         throw Errors.accountClosed(accountId);
       }
@@ -251,6 +262,7 @@ export function createAccountService(db: D1Database): AccountService {
         throw Errors.accountNotFound(accountId);
       }
 
+      if (isSystemAccount(accountId)) throw Errors.bankRecord(accountId);
       if (account.status === 'CLOSED') {
         return; // Already closed
       }
@@ -264,12 +276,25 @@ export function createAccountService(db: D1Database): AccountService {
 
       const now = new Date().toISOString();
 
-      await db
+      // Checked as the account closes, so nothing can arrive in between.
+      const closed = await db
         .prepare(
-          `UPDATE accounts SET status = ?, closed_at = ?, updated_at = ? WHERE id = ?`
+          `UPDATE accounts SET status = 'CLOSED', closed_at = ?1, updated_at = ?1
+           WHERE id = ?2 AND status != 'CLOSED' AND balance_ledger = 0 AND balance_held = 0
+             AND NOT EXISTS (SELECT 1 FROM ach_transfers
+               WHERE account_id = ?2 AND status IN ('PENDING', 'SUBMITTED'))
+             AND NOT EXISTS (SELECT 1 FROM wire_transfers
+               WHERE account_id = ?2 AND status IN ('PENDING', 'SCREENING'))
+             AND NOT EXISTS (SELECT 1 FROM loans
+               WHERE account_id = ?2 AND status NOT IN ('PAID_OFF', 'CHARGED_OFF'))`
         )
-        .bind('CLOSED', now, now, accountId)
+        .bind(now, accountId)
         .run();
+      if (closed.meta.changes === 0) {
+        throw Errors.validationError({
+          balance: ['Account has card holds, transfers in progress or an open loan'],
+        });
+      }
     },
 
     async listAccounts(options: ListAccountsOptions) {

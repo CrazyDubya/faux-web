@@ -73,39 +73,40 @@ export async function checkTransactionRateLimit(c: Context, amount: number): Pro
 }
 
 /**
- * Check daily amount limit
+ * Set an amount aside from the agent's daily limit before moving the money, in
+ * one statement so that simultaneous requests cannot share the same headroom.
+ * Returns a function that gives it back if the movement fails, or null when the
+ * limit does not allow the amount.
  */
-export async function checkDailyAmountLimit(c: Context, amount: number): Promise<boolean> {
+export async function reserveDailyAmount(
+  c: Context,
+  amount: number
+): Promise<(() => Promise<void>) | null> {
   const agent = c.get('agent') as Agent | undefined;
-  if (!agent) return true;
+  if (!agent) return async () => {};
 
-  const dayStart = `${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`;
-  const result = await c.env.DB
-    .prepare(
-      `SELECT SUM(amount_total) as total FROM agent_rate_limits
-       WHERE agent_id = ? AND window_start >= ? AND window_type = 'MINUTE'`
-    )
-    .bind(agent.id, dayStart)
-    .first();
-
-  return ((result?.total as number) || 0) + amount <= agent.daily_amount_limit;
-}
-
-/**
- * Record an accepted transaction's amount toward the daily limit. Call only
- * after the money has moved.
- */
-export async function recordDailyAmount(c: Context, amount: number): Promise<void> {
-  const agent = c.get('agent') as Agent | undefined;
-  if (!agent) return;
-
-  await c.env.DB
+  const window = minuteStart();
+  const dayStart = `${window.slice(0, 10)}T00:00:00.000Z`;
+  const reserved = await c.env.DB
     .prepare(
       `INSERT INTO agent_rate_limits (agent_id, window_start, window_type, amount_total)
-       VALUES (?, ?, 'MINUTE', ?)
+       SELECT ?1, ?2, 'MINUTE', ?3
+       WHERE (SELECT COALESCE(SUM(amount_total), 0) FROM agent_rate_limits
+              WHERE agent_id = ?1 AND window_start >= ?4 AND window_type = 'MINUTE') + ?3 <= ?5
        ON CONFLICT (agent_id, window_start, window_type)
        DO UPDATE SET amount_total = amount_total + excluded.amount_total`
     )
-    .bind(agent.id, minuteStart(), amount)
+    .bind(agent.id, window, amount, dayStart, agent.daily_amount_limit)
     .run();
+  if (reserved.meta.changes === 0) return null;
+
+  return async () => {
+    await c.env.DB
+      .prepare(
+        `UPDATE agent_rate_limits SET amount_total = amount_total - ?
+         WHERE agent_id = ? AND window_start = ? AND window_type = 'MINUTE'`
+      )
+      .bind(amount, agent.id, window)
+      .run();
+  };
 }

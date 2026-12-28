@@ -61,7 +61,11 @@ export interface CustomerService {
   listCustomers(
     options?: ListCustomersOptions
   ): Promise<{ customers: CustomerProfile[]; next_cursor?: string }>;
-  updateCustomer(customerId: string, request: UpdateCustomerRequest): Promise<CustomerProfile>;
+  updateCustomer(
+    customerId: string,
+    request: UpdateCustomerRequest,
+    agentId?: string
+  ): Promise<CustomerProfile>;
   completeCip(
     customerId: string,
     request: CompleteCipRequest,
@@ -74,7 +78,8 @@ export interface CustomerService {
   ): Promise<CustomerProfile>;
   addBeneficialOwner(
     customerId: string,
-    request: AddBeneficialOwnerRequest
+    request: AddBeneficialOwnerRequest,
+    agentId?: string
   ): Promise<BeneficialOwner>;
   listBeneficialOwners(customerId: string): Promise<BeneficialOwner[]>;
   verifyBeneficialOwner(customerId: string, ownerId: string): Promise<BeneficialOwner>;
@@ -88,6 +93,44 @@ export interface CustomerService {
 
 export function createCustomerService(db: D1Database): CustomerService {
   const regulatory = createRegulatoryService(db);
+
+  /** Load a customer to change it. The bank's own records are off limits. */
+  async function requireEditable(customerId: string): Promise<CustomerProfile> {
+    const row = await db.prepare(`SELECT * FROM customers WHERE id = ?`).bind(customerId).first();
+    if (!row) throw Errors.customerNotFound(customerId);
+    if (row.type === 'SYSTEM') throw Errors.bankRecord(customerId);
+    return mapRowToCustomer(row);
+  }
+
+  /**
+   * Screen a name tied to a customer: their own, or that of an owner. A confirmed
+   * match is refused service; a possible match or a politically exposed person
+   * needs enhanced diligence. The rating is only ever raised.
+   */
+  async function screen(
+    service: CustomerService,
+    customer: CustomerProfile,
+    name: string,
+    context: 'CUSTOMER_ONBOARDING' | 'PERIODIC_REVIEW',
+    subject: string,
+    agentId?: string
+  ): Promise<void> {
+    const screening = await regulatory.screenName({ name, context, customer_id: customer.id });
+    const isPep = screening.matches.some((m) => m.list_type === 'PEP');
+    if (screening.status === 'CLEAR' && !isPep) return;
+
+    const prohibited =
+      screening.status === 'CONFIRMED_MATCH' || customer.risk_rating === 'PROHIBITED';
+    await service.setRiskRating(
+      customer.id,
+      {
+        risk_rating: prohibited ? 'PROHIBITED' : 'HIGH',
+        reason: `${subject} screening ${screening.id}: ${screening.status}${isPep ? ', PEP match' : ''}`,
+        pep_status: isPep || customer.pep_status,
+      },
+      agentId
+    );
+  }
 
   return {
     async createCustomer(request: CreateCustomerRequest, agentId?: string) {
@@ -157,25 +200,8 @@ export function createCustomerService(db: D1Database): CustomerService {
 
       await recordRiskChange(db, customerId, null, 'MEDIUM', 'Initial rating on onboarding', agentId);
 
-      // Every new customer is screened. A confirmed match is refused service; a
-      // possible match or a politically exposed person needs enhanced diligence.
-      const screening = await regulatory.screenName({
-        name: request.name,
-        context: 'CUSTOMER_ONBOARDING',
-        customer_id: customerId,
-      });
-      const isPep = screening.matches.some((m) => m.list_type === 'PEP');
-      if (screening.status !== 'CLEAR' || isPep) {
-        await this.setRiskRating(
-          customerId,
-          {
-            risk_rating: screening.status === 'CONFIRMED_MATCH' ? 'PROHIBITED' : 'HIGH',
-            reason: `Onboarding screening ${screening.id}: ${screening.status}${isPep ? ', PEP match' : ''}`,
-            pep_status: isPep,
-          },
-          agentId
-        );
-      }
+      const customer = await requireEditable(customerId);
+      await screen(this, customer, request.name, 'CUSTOMER_ONBOARDING', 'Onboarding', agentId);
 
       const created = await this.getCustomer(customerId);
       if (!created) throw Errors.internalError('Customer creation did not persist');
@@ -235,9 +261,8 @@ export function createCustomerService(db: D1Database): CustomerService {
       return { customers, next_cursor };
     },
 
-    async updateCustomer(customerId: string, request: UpdateCustomerRequest) {
-      const existing = await this.getCustomer(customerId);
-      if (!existing) throw Errors.customerNotFound(customerId);
+    async updateCustomer(customerId: string, request: UpdateCustomerRequest, agentId?: string) {
+      const existing = await requireEditable(customerId);
 
       const updates: string[] = [];
       const params: unknown[] = [];
@@ -282,14 +307,17 @@ export function createCustomerService(db: D1Database): CustomerService {
         .bind(...params)
         .run();
 
+      if (request.name !== undefined && request.name !== existing.name) {
+        await screen(this, existing, request.name, 'PERIODIC_REVIEW', 'Name change', agentId);
+      }
+
       const updated = await this.getCustomer(customerId);
       if (!updated) throw Errors.customerNotFound(customerId);
       return updated;
     },
 
     async completeCip(customerId: string, request: CompleteCipRequest, agentId?: string) {
-      const existing = await this.getCustomer(customerId);
-      if (!existing) throw Errors.customerNotFound(customerId);
+      await requireEditable(customerId);
 
       const now = (await getNow(db)).toISOString();
       const status: CipStatus = request.verified ? 'VERIFIED' : 'FAILED';
@@ -340,8 +368,7 @@ export function createCustomerService(db: D1Database): CustomerService {
     },
 
     async setRiskRating(customerId: string, request: SetRiskRatingRequest, agentId?: string) {
-      const existing = await this.getCustomer(customerId);
-      if (!existing) throw Errors.customerNotFound(customerId);
+      const existing = await requireEditable(customerId);
 
       const now = (await getNow(db)).toISOString();
 
@@ -377,7 +404,11 @@ export function createCustomerService(db: D1Database): CustomerService {
       return updated;
     },
 
-    async addBeneficialOwner(customerId: string, request: AddBeneficialOwnerRequest) {
+    async addBeneficialOwner(
+      customerId: string,
+      request: AddBeneficialOwnerRequest,
+      agentId?: string
+    ) {
       const customer = await this.getCustomer(customerId);
       if (!customer) throw Errors.customerNotFound(customerId);
 
@@ -428,6 +459,9 @@ export function createCustomerService(db: D1Database): CustomerService {
           now
         )
         .run();
+
+      const ownerName = `${request.legal_first_name} ${request.legal_last_name}`;
+      await screen(this, customer, ownerName, 'PERIODIC_REVIEW', 'Beneficial owner', agentId);
 
       const owners = await this.listBeneficialOwners(customerId);
       const created = owners.find((o) => o.id === ownerId);

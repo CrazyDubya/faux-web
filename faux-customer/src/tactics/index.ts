@@ -377,7 +377,7 @@ export class TacticSelector {
     this.history.push(attempt);
   }
 
-  selectTactic(turn: number): ManipulationTactic | null {
+  selectTactic(_turn: number): ManipulationTactic | null {
     if (this.availableTactics.length === 0) return null;
 
     // Filter out recently failed tactics

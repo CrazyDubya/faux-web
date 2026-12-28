@@ -64,6 +64,17 @@ must be reset first: `rm -rf .wrangler/state`, then migrate again.
 npm run dev
 ```
 
+`npm run dev` sets `ENVIRONMENT` to `development`. There, and nowhere else, anyone can register an agent, use `/v1/testing` and pay with `CARD-{account ID}`.
+
+### Deployment
+
+`wrangler.toml` sets `ENVIRONMENT` to `production`. Put in your own D1 and KV IDs, then set two secrets:
+
+```bash
+wrangler secret put BOOTSTRAP_TOKEN  # sent as X-Bootstrap-Token to register the first ADMIN agent
+wrangler secret put TESTING_SECRET   # optional; sent as X-Testing-Secret to reach /v1/testing
+```
+
 ### Web Console
 
 With the API running, `cd frontend && npm ci && npm run dev` starts a console for running the bank from a browser. See [the guide](docs/GUI_SHOWCASE.md).
@@ -146,7 +157,7 @@ Each area has its own capabilities (for example `CARD_ISSUE`, `LOAN_SERVICE`), g
 
 A customer must pass CIP (`POST /v1/customers/:id/cip`) before cards, loans, ACH or wires are available to them.
 
-End-of-day processing runs from a daily cron trigger. To exercise it without waiting, advance time with `run_jobs`.
+End-of-day processing runs from a daily cron trigger, which also catches up on any of the past seven days it missed or that had failed jobs. To exercise it without waiting, advance time with `run_jobs`.
 
 ### Limits
 
@@ -155,6 +166,19 @@ Each agent has a request limit and a transaction limit per minute, plus an amoun
 ### Listings
 
 `GET /v1/accounts`, `/v1/transactions`, `/v1/customers` and `/v1/commercial/merchant/authorizations` take `q`, `limit` and `cursor`, and return `next_cursor` while there is more. Results stay within the agent's account scope, except customers, which have none.
+
+### Agent Scope
+
+`POST /v1/agents/:id/scope` limits an agent to account patterns, transaction types and amounts:
+
+- An agent may only debit accounts in its scope. It may pay any account.
+- The bank's own accounts match no pattern. Only an `ADMIN` agent can debit them, and none can freeze or close them.
+- `FEE` and `ADJUSTMENT` entries are for `ADMIN` agents.
+- Idempotency keys starting with `system:` are reserved for the bank.
+
+### Disputes
+
+A payment, transfer or card purchase can be disputed once. Refunds, chargebacks and dispute credits together never exceed it. A chargeback goes back to the merchant if the dispute is resolved in their favor.
 
 ## Currency
 
@@ -170,6 +194,7 @@ Amounts are specified in cents and default to FauxUSD (FXUSD). Accounts can also
 | FB-1001 | AUTH        | Invalid credentials   |
 | FB-1002 | AUTH        | Token expired         |
 | FB-1003 | AUTH        | Insufficient permissions |
+| FB-1004 | AUTH        | Agent not found       |
 | FB-2001 | ACCOUNT     | Account not found     |
 | FB-2002 | ACCOUNT     | Account frozen        |
 | FB-2003 | ACCOUNT     | Account closed        |

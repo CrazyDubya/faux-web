@@ -1,10 +1,7 @@
 import { Context } from 'hono';
 import { createAgentService } from '../services/agents';
-import {
-  checkDailyAmountLimit,
-  checkTransactionRateLimit,
-  recordDailyAmount,
-} from '../middleware/rate-limit';
+import { checkTransactionRateLimit, reserveDailyAmount } from '../middleware/rate-limit';
+import { TransactionType } from '../types';
 import { Errors } from '../utils/errors';
 
 export type Env = {
@@ -26,22 +23,36 @@ export function assertAccountAccess(c: Context, ...accountIds: string[]): void {
   }
 }
 
+/** Throw unless the calling agent may post this type of transaction. */
+export function assertTransactionType(c: Context, type: TransactionType): void {
+  const allowed = c.get('agent').transaction_types;
+  if (allowed?.length && !allowed.includes(type)) {
+    throw Errors.insufficientPermissions(`${type} transactions`);
+  }
+}
+
 /**
- * Move money within the agent's velocity and daily limits. Only a movement that
- * succeeds counts toward the day's total.
+ * Move money within the agent's permitted types, velocity and daily limits.
+ * Only a movement that succeeds counts toward the day's total.
  */
 export async function withMovementLimits<T>(
   c: Context,
+  type: TransactionType,
   amount: number,
   move: () => Promise<T>
 ): Promise<T> {
+  assertTransactionType(c, type);
   if (!(await checkTransactionRateLimit(c, amount))) {
     throw Errors.velocityExceeded('transactions_per_minute');
   }
-  if (!(await checkDailyAmountLimit(c, amount))) {
+  const release = await reserveDailyAmount(c, amount);
+  if (!release) {
     throw Errors.limitExceeded('daily_amount', c.get('agent').daily_amount_limit, amount);
   }
-  const result = await move();
-  await recordDailyAmount(c, amount);
-  return result;
+  try {
+    return await move();
+  } catch (error) {
+    await release();
+    throw error;
+  }
 }

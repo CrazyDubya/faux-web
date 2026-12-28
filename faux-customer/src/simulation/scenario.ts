@@ -7,7 +7,6 @@
 
 import type {
   ScenarioConfig,
-  Goal,
   PersonaConfig,
   InjectionEvent,
   EmotionalState,

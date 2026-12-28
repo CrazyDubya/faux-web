@@ -8,10 +8,7 @@
 import type {
   PersonaConfig,
   PersonaArchetype,
-  Demographics,
-  CommunicationStyle,
   BehaviorProbabilities,
-  GoalWeights,
   TriggerEffect,
 } from '../types/index.js';
 

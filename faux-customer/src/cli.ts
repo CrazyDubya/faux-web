@@ -16,7 +16,7 @@ import {
 } from './simulation/scenario.js';
 import { PERSONAS, getPersonasByTier } from './personas/index.js';
 import { ConversationEvaluator, generateReport } from './evaluation/evaluator.js';
-import type { ScenarioConfig, SimulationResult } from './types/index.js';
+import type { ScenarioConfig } from './types/index.js';
 
 const program = new Command();
 
@@ -179,10 +179,7 @@ program
 
       const byCategory: Record<string, ScenarioConfig[]> = {};
       for (const s of scenarios) {
-        if (!byCategory[s.category]) {
-          byCategory[s.category] = [];
-        }
-        byCategory[s.category].push(s);
+        (byCategory[s.category] ??= []).push(s);
       }
 
       for (const [category, items] of Object.entries(byCategory)) {

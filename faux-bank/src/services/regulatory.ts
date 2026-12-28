@@ -31,6 +31,7 @@ import { Errors } from '../utils/errors';
 import { getNow } from '../utils/clock';
 import { compareNames, normalizeName } from '../utils/name-match';
 import { addDays, addBusinessDays, toBusinessDate } from '../utils/dates';
+import { SYSTEM_ACCOUNTS } from './system-accounts';
 
 /**
  * Regulatory Service
@@ -69,6 +70,9 @@ export interface RegulatoryService {
     request: ReviewScreeningRequest,
     agentId?: string
   ): Promise<SanctionsScreening>;
+
+  /** Whether a reviewer already ruled out a match for this customer's counterparty. */
+  wasCleared(customerId: string, name: string): Promise<boolean>;
 
   // Currency transaction reports
   aggregateCtrs(businessDate: string): Promise<CtrAggregationResult>;
@@ -243,9 +247,23 @@ export function createRegulatoryService(db: D1Database): RegulatoryService {
       return updated;
     },
 
+    async wasCleared(customerId: string, name: string) {
+      const row = await db
+        .prepare(
+          `SELECT status FROM sanctions_screenings
+           WHERE customer_id = ? AND subject_name = ? AND context = 'ACH_TRANSFER'
+             AND reviewed_at IS NOT NULL
+           ORDER BY reviewed_at DESC LIMIT 1`
+        )
+        .bind(customerId, name)
+        .first();
+      return row?.status === 'FALSE_POSITIVE';
+    },
+
     async aggregateCtrs(businessDate: string) {
       // Cash transactions are those crossing the teller line, which is what
-      // currency reporting covers; card and transfer activity is out of scope.
+      // currency reporting covers; card and transfer activity is out of scope,
+      // as is an opening deposit, which the bank funds from its own accounts.
       const result = await db
         .prepare(
           `SELECT
@@ -259,6 +277,7 @@ export function createRegulatoryService(db: D1Database): RegulatoryService {
            JOIN accounts a
              ON a.id = CASE WHEN t.type = 'DEPOSIT' THEN t.credit_account_id ELSE t.debit_account_id END
            WHERE t.type IN ('DEPOSIT', 'WITHDRAWAL')
+             AND '${SYSTEM_ACCOUNTS.EXTERNAL}' IN (t.debit_account_id, t.credit_account_id)
              AND t.status = 'POSTED'
              AND date(t.created_at) = ?
              AND a.owner_id NOT IN ('SYSTEM', 'EXTERNAL')`
@@ -428,6 +447,14 @@ export function createRegulatoryService(db: D1Database): RegulatoryService {
         });
       }
 
+      if (request.customer_id !== undefined) {
+        const customer = await db
+          .prepare(`SELECT id FROM customers WHERE id = ?`)
+          .bind(request.customer_id)
+          .first();
+        if (!customer) throw Errors.customerNotFound(request.customer_id);
+      }
+
       const reportId = generateSarId();
       const now = await getNow(db);
       const nowIso = now.toISOString();
@@ -528,6 +555,7 @@ export function createRegulatoryService(db: D1Database): RegulatoryService {
            JOIN accounts a
              ON a.id = CASE WHEN t.type = 'DEPOSIT' THEN t.credit_account_id ELSE t.debit_account_id END
            WHERE t.type IN ('DEPOSIT', 'WITHDRAWAL')
+             AND '${SYSTEM_ACCOUNTS.EXTERNAL}' IN (t.debit_account_id, t.credit_account_id)
              AND t.status = 'POSTED'
              AND date(t.created_at) BETWEEN ? AND ?
              AND t.amount >= ?

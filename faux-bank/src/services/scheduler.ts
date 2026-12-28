@@ -1,6 +1,7 @@
 import { D1Database } from '@cloudflare/workers-types';
 import {
   CurrencyCode,
+  ERROR_CODES,
   JobRunStatus,
   MerchantSettlement,
   ScheduledJobName,
@@ -10,7 +11,7 @@ import {
   MERCHANT_PER_TRANSACTION_FEE,
 } from '../types';
 import { generateJobRunId, generateSettlementBatchId, generateUUID } from '../utils/ids';
-import { Errors } from '../utils/errors';
+import { Errors, FauxBankAPIError } from '../utils/errors';
 import { endOfDay, getNow } from '../utils/clock';
 import {
   addDays,
@@ -21,6 +22,7 @@ import {
   toBusinessDate,
 } from '../utils/dates';
 import { applyBps, dailyAccrualMicros, microsRemainder, microsToCents } from '../utils/money';
+import { accountScope, AccountScope } from './account-scope';
 import { createCardService } from './cards';
 import { createLedgerService } from './ledger';
 import { createLoanService } from './loans';
@@ -75,6 +77,7 @@ export interface SchedulerService {
     limit?: number;
   }): Promise<ScheduledJobRun[]>;
   listSettlements(options?: {
+  scope?: AccountScope;
     merchant_account_id?: string;
     settlement_date?: string;
     limit?: number;
@@ -195,7 +198,7 @@ export function createSchedulerService(db: D1Database): SchedulerService {
             debit_account: cents > 0 ? expense : accountId,
             credit_account: cents > 0 ? accountId : income,
             memo: cents > 0 ? 'Interest earned' : 'Interest charged',
-            idempotency_key: `INTEREST-${accountId}-${businessDate}`,
+            idempotency_key: `system:INTEREST-${accountId}-${businessDate}`,
             effective_at: timestamp,
             allow_overdraft: true,
           },
@@ -224,7 +227,7 @@ export function createSchedulerService(db: D1Database): SchedulerService {
          WHERE status = 'ACTIVE' AND monthly_fee > 0 AND currency = 'FXUSD'
            AND owner_id NOT IN ('SYSTEM', 'EXTERNAL') AND date(created_at) <= ?
            AND NOT EXISTS (
-             SELECT 1 FROM transactions t WHERE t.idempotency_key = 'MONTHLYFEE-' || accounts.id || '-' || ?
+             SELECT 1 FROM transactions t WHERE t.idempotency_key = 'system:MONTHLYFEE-' || accounts.id || '-' || ?
            )`
       )
       .bind(businessDate, month)
@@ -238,7 +241,7 @@ export function createSchedulerService(db: D1Database): SchedulerService {
         debit_account: row.id as string,
         credit_account: SYSTEM_ACCOUNTS.FEE_INCOME,
         memo: `Monthly maintenance fee ${month}`,
-        idempotency_key: `MONTHLYFEE-${row.id}-${month}`,
+        idempotency_key: `system:MONTHLYFEE-${row.id}-${month}`,
         effective_at: endOfDay(businessDate),
         allow_overdraft: true,
       });
@@ -449,7 +452,8 @@ export function createSchedulerService(db: D1Database): SchedulerService {
       }
 
       // Any failed record leaves the run FAILED so the next attempt retries it.
-      await db
+      const finish = async (status: JobRunStatus) =>
+        db
         .prepare(
           `UPDATE scheduled_job_runs SET
             status = ?, records_processed = ?, records_failed = ?, total_amount = ?,
@@ -457,7 +461,7 @@ export function createSchedulerService(db: D1Database): SchedulerService {
            WHERE id = ?`
         )
         .bind(
-          outcome.failed ? 'FAILED' : 'COMPLETED',
+          status,
           outcome.processed,
           outcome.failed ?? 0,
           outcome.amount ?? 0,
@@ -467,6 +471,11 @@ export function createSchedulerService(db: D1Database): SchedulerService {
           runId
         )
         .run();
+      await finish(outcome.failed ? 'FAILED' : 'COMPLETED').catch((error) => {
+        // Only one run a day may stand as completed, and an overlapping one is.
+        if (!/UNIQUE constraint failed: scheduled_job_runs/.test(String(error))) throw error;
+        return finish('SUPERSEDED');
+      });
 
       const row = await db
         .prepare(`SELECT * FROM scheduled_job_runs WHERE id = ?`)
@@ -485,7 +494,13 @@ export function createSchedulerService(db: D1Database): SchedulerService {
 
       const runs: ScheduledJobRun[] = [];
       for (const job of jobs) {
-        if (!done.has(job)) runs.push(await this.runJob(job, businessDate));
+        if (done.has(job)) continue;
+        try {
+          runs.push(await this.runJob(job, businessDate));
+        } catch (error) {
+          // An overlapping cycle got to this one first.
+          if (!(error instanceof FauxBankAPIError && error.code === ERROR_CODES.JOB_ALREADY_RUN)) throw error;
+        }
       }
       return runs;
     },
@@ -509,8 +524,9 @@ export function createSchedulerService(db: D1Database): SchedulerService {
     },
 
     async listSettlements(options = {}) {
-      let query = `SELECT * FROM merchant_settlements WHERE 1 = 1`;
-      const params: unknown[] = [];
+      const scope = options.scope ?? accountScope(null);
+      let query = `SELECT * FROM merchant_settlements WHERE ${scope.on('merchant_account_id')}`;
+      const params: unknown[] = [...scope.params()];
       if (options.merchant_account_id) {
         query += ` AND merchant_account_id = ?`;
         params.push(options.merchant_account_id);
@@ -528,10 +544,31 @@ export function createSchedulerService(db: D1Database): SchedulerService {
   };
 }
 
-/** Cron entry point: closes out the day that has just ended. */
+/** How many past days a nightly run looks back over. */
+const CATCH_UP_DAYS = 7;
+
+/**
+ * Cron entry point: closes out the day that has just ended, after any recent
+ * day that was missed or left with failed jobs. Jobs already done are skipped.
+ */
 export async function runScheduledCycle(db: D1Database): Promise<ScheduledJobRun[]> {
   const today = toBusinessDate((await getNow(db)).toISOString());
-  return createSchedulerService(db).runEndOfDay(addDays(today, -1));
+  const yesterday = addDays(today, -1);
+  const first = await db
+    .prepare(`SELECT MIN(business_date) AS day FROM scheduled_job_runs WHERE business_date >= ?`)
+    .bind(addDays(today, -CATCH_UP_DAYS))
+    .first();
+  const earlier = await db
+    .prepare(`SELECT 1 AS found FROM scheduled_job_runs WHERE business_date < ?`)
+    .bind(addDays(today, -CATCH_UP_DAYS))
+    .first();
+
+  // A bank that has run before owes every day since; a new one only yesterday.
+  let day = earlier ? addDays(today, -CATCH_UP_DAYS) : ((first?.day as string) ?? yesterday);
+  const scheduler = createSchedulerService(db);
+  const runs: ScheduledJobRun[] = [];
+  for (; day < today; day = addDays(day, 1)) runs.push(...(await scheduler.runEndOfDay(day)));
+  return runs;
 }
 
 function mapRowToRun(row: Record<string, unknown>): ScheduledJobRun {

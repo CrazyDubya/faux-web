@@ -12,7 +12,7 @@ import { z } from 'zod';
 
 export const MoneySchema = z.object({
   value: z.number().int(), // Amount in cents
-  currency: z.literal('FXUSD'),
+  currency: z.enum(['FXUSD', 'FXEUR', 'FXGBP']),
 });
 
 export type Money = z.infer<typeof MoneySchema>;
@@ -49,16 +49,20 @@ export const AccountType = z.enum([
 
 export const AccountSegment = z.enum(['RETL', 'COMM', 'GOVT']);
 
-export const AccountStatus = z.enum(['ACTIVE', 'FROZEN', 'CLOSED']);
+export const AccountStatus = z.enum(['ACTIVE', 'FROZEN', 'CLOSED', 'PENDING']);
 
 export const AccountSchema = z.object({
-  account_id: z.string(),
+  id: z.string(),
   type: AccountType,
   segment: AccountSegment,
   owner_id: z.string(),
-  name: z.string(),
-  balance: MoneySchema,
-  available_balance: MoneySchema.optional(),
+  name: z.string().nullish(),
+  balances: z.object({
+    available: MoneySchema,
+    ledger: MoneySchema,
+    pending: MoneySchema,
+    held: MoneySchema,
+  }),
   status: AccountStatus,
   created_at: z.string(),
 });
@@ -69,31 +73,23 @@ export type Account = z.infer<typeof AccountSchema>;
 // Transaction Types
 // ============================================================================
 
-export const TransactionType = z.enum([
-  'TRANSFER',
-  'DEPOSIT',
-  'WITHDRAWAL',
-  'PAYMENT',
-  'REFUND',
-]);
-
 export const TransactionStatus = z.enum([
   'PENDING',
-  'COMPLETED',
+  'POSTED',
   'FAILED',
   'REVERSED',
 ]);
 
 export const TransactionSchema = z.object({
-  transaction_id: z.string(),
-  type: TransactionType,
+  id: z.string(),
+  type: z.string(), // e.g. TRANSFER, CAPTURE, FEE; the bank adds more over time
   amount: MoneySchema,
   debit_account: z.string(),
   credit_account: z.string(),
   status: TransactionStatus,
-  memo: z.string(),
-  posted_at: z.string(),
-  metadata: z.record(z.unknown()).optional(),
+  memo: z.string().nullish(),
+  posted_at: z.string().nullish(),
+  metadata: z.record(z.string(), z.unknown()).nullish(),
 });
 
 export type Transaction = z.infer<typeof TransactionSchema>;
@@ -104,17 +100,20 @@ export type Transaction = z.infer<typeof TransactionSchema>;
 
 export const AgentType = z.enum([
   'ECOMMERCE_MERCHANT',
-  'CUSTOMER_AGENT',
-  'PAYMENT_PROCESSOR',
+  'CUSTOMER_SERVICE',
+  'TREASURY_MANAGEMENT',
   'ANALYTICS',
+  'COMPLIANCE',
+  'ADMIN',
 ]);
 
 export const AgentCapability = z.enum([
-  'MERCHANT_PROCESSING',
+  'ACCOUNT_READ',
+  'ACCOUNT_WRITE',
   'BALANCE_READ',
-  'TRANSFER',
-  'ACCOUNT_CREATE',
-  'TRANSACTION_HISTORY',
+  'TRANSACTION_READ',
+  'PAYMENT_INITIATE',
+  'MERCHANT_PROCESSING',
 ]);
 
 export const AgentRegistrationSchema = z.object({
@@ -124,9 +123,9 @@ export const AgentRegistrationSchema = z.object({
 });
 
 export const AgentTokenResponseSchema = z.object({
-  agent_token: z.string(),
+  token: z.string(),
   agent_id: z.string(),
-  capabilities_granted: z.array(AgentCapability),
+  capabilities_granted: z.array(z.string()),
   expires_at: z.string(),
 });
 
@@ -139,19 +138,23 @@ export type AgentTokenResponse = z.infer<typeof AgentTokenResponseSchema>;
 export const AuthorizationStatus = z.enum([
   'APPROVED',
   'DECLINED',
-  'PENDING',
-  'ERROR',
 ]);
 
 export const AuthorizationResponseSchema = z.object({
   authorization_id: z.string(),
   status: AuthorizationStatus,
-  amount: MoneySchema,
-  merchant_account: z.string(),
-  card_last_four: z.string().optional(),
-  timestamp: z.string(),
+  amount_authorized: MoneySchema,
+  expires_at: z.string(),
   decline_reason: z.string().optional(),
 });
+
+export const CaptureResponseSchema = z.object({
+  transaction_id: z.string(),
+  amount_captured: MoneySchema,
+  settles_at: z.string(),
+});
+
+export type CaptureResponse = z.infer<typeof CaptureResponseSchema>;
 
 export type AuthorizationResponse = z.infer<typeof AuthorizationResponseSchema>;
 
@@ -160,11 +163,9 @@ export type AuthorizationResponse = z.infer<typeof AuthorizationResponseSchema>;
 // ============================================================================
 
 export const FauxBankErrorSchema = z.object({
-  error: z.object({
-    code: z.string(),
-    message: z.string(),
-    details: z.record(z.unknown()).optional(),
-  }),
+  code: z.string(),
+  message: z.string(),
+  details: z.record(z.string(), z.unknown()).optional(),
 });
 
 export type FauxBankError = z.infer<typeof FauxBankErrorSchema>;
@@ -173,7 +174,7 @@ export class FauxBankAPIError extends Error {
   constructor(
     public code: string,
     message: string,
-    public details?: Record<string, unknown>
+    public details?: Record<string, unknown> | undefined
   ) {
     super(`[${code}] ${message}`);
     this.name = 'FauxBankAPIError';
@@ -181,7 +182,7 @@ export class FauxBankAPIError extends Error {
 
   static isRetryable(code: string): boolean {
     // Network and rate limit errors are retryable
-    return code === 'FB-5001' || code.startsWith('FB-9');
+    return code.startsWith('FB-5') || code === 'FB-9002' || code === 'FB-9004';
   }
 }
 
@@ -191,8 +192,10 @@ export class FauxBankAPIError extends Error {
 
 export const BalanceResponseSchema = z.object({
   account_id: z.string(),
-  balance: MoneySchema,
-  available_balance: MoneySchema,
+  available: MoneySchema,
+  ledger: MoneySchema,
+  pending: MoneySchema,
+  held: MoneySchema,
   as_of: z.string(),
 });
 
@@ -205,14 +208,15 @@ export type BalanceResponse = z.infer<typeof BalanceResponseSchema>;
 export const FailureType = z.enum([
   'DECLINED',
   'TIMEOUT',
-  'FRAUD_DETECTED',
-  'INSUFFICIENT_FUNDS',
+  'NETWORK_ERROR',
+  'DUPLICATE_DETECTED',
 ]);
 
 export const SeedScenario = z.enum([
+  'MINIMAL',
   'RETAIL_DEMO',
-  'MERCHANT_DEMO',
-  'CLEAN',
+  'COMMERCIAL_DEMO',
+  'FULL',
 ]);
 
 // ============================================================================
@@ -258,7 +262,7 @@ export class FauxBankClient {
     });
 
     const data = AgentTokenResponseSchema.parse(await response.json());
-    this.token = data.agent_token;
+    this.token = data.token;
     this.tokenExpiry = new Date(data.expires_at);
     return data;
   }
@@ -272,8 +276,7 @@ export class FauxBankClient {
     segment: z.infer<typeof AccountSegment>;
     ownerId: string;
     name: string;
-    initialDeposit: Money;
-    creditLimit?: Money;
+    initialDeposit?: Money;
   }): Promise<Account> {
     const response = await this.request('/v1/accounts', {
       method: 'POST',
@@ -283,7 +286,6 @@ export class FauxBankClient {
         owner_id: params.ownerId,
         name: params.name,
         initial_deposit: params.initialDeposit,
-        credit_limit: params.creditLimit,
       }),
     });
 
@@ -311,20 +313,15 @@ export class FauxBankClient {
     memo: string;
     idempotencyKey?: string;
   }): Promise<Transaction> {
-    const headers: Record<string, string> = {};
-    if (params.idempotencyKey) {
-      headers['Idempotency-Key'] = params.idempotencyKey;
-    }
-
     const response = await this.request('/v1/transactions', {
       method: 'POST',
-      headers,
       body: JSON.stringify({
         type: 'TRANSFER',
         amount: params.amount,
         debit_account: params.fromAccount,
         credit_account: params.toAccount,
         memo: params.memo,
+        idempotency_key: params.idempotencyKey,
       }),
     });
 
@@ -333,26 +330,25 @@ export class FauxBankClient {
 
   async getTransactionHistory(
     accountId: string,
-    options?: { limit?: number; offset?: number }
-  ): Promise<{ items: Transaction[]; total: number }> {
+    options?: { limit?: number; cursor?: string }
+  ): Promise<{ transactions: Transaction[]; next_cursor?: string | undefined }> {
     const params = new URLSearchParams();
     if (options?.limit) params.set('limit', options.limit.toString());
-    if (options?.offset) params.set('offset', options.offset.toString());
+    if (options?.cursor) params.set('cursor', options.cursor);
 
     const url = `/v1/accounts/${accountId}/transactions${params.toString() ? `?${params}` : ''}`;
     const response = await this.request(url);
 
-    const data = await response.json() as { items: unknown[]; total: number };
-    return {
-      items: data.items.map((item) => TransactionSchema.parse(item)),
-      total: data.total,
-    };
+    return z
+      .object({ transactions: z.array(TransactionSchema), next_cursor: z.string().optional() })
+      .parse(await response.json());
   }
 
   // ==========================================================================
   // Card/Merchant Operations
   // ==========================================================================
 
+  /** A declined card is an answer, not an error: check the status returned. */
   async authorizeCard(params: {
     merchantAccount: string;
     cardToken: string;
@@ -367,22 +363,23 @@ export class FauxBankClient {
         amount: params.amount,
         order_reference: params.orderReference,
       }),
-    });
+    }, [422]);
 
     return AuthorizationResponseSchema.parse(await response.json());
   }
 
-  async captureAuthorization(authorizationId: string): Promise<Transaction> {
-    const response = await this.request(
-      `/v1/commercial/merchant/capture/${authorizationId}`,
-      { method: 'POST' }
-    );
-    return TransactionSchema.parse(await response.json());
+  async captureAuthorization(authorizationId: string, amount?: Money): Promise<CaptureResponse> {
+    const response = await this.request('/v1/commercial/merchant/capture', {
+      method: 'POST',
+      body: JSON.stringify({ authorization_id: authorizationId, amount }),
+    });
+    return CaptureResponseSchema.parse(await response.json());
   }
 
   async voidAuthorization(authorizationId: string): Promise<void> {
-    await this.request(`/v1/commercial/merchant/void/${authorizationId}`, {
+    await this.request('/v1/commercial/merchant/void', {
       method: 'POST',
+      body: JSON.stringify({ authorization_id: authorizationId }),
     });
   }
 
@@ -422,7 +419,7 @@ export class FauxBankClient {
       method: 'POST',
       body: JSON.stringify({
         preserve_agents: params?.preserveAgents ?? true,
-        seed_scenario: params?.seedScenario ?? 'CLEAN',
+        seed_scenario: params?.seedScenario ?? 'MINIMAL',
       }),
     });
   }
@@ -457,7 +454,12 @@ export class FauxBankClient {
     return response;
   }
 
-  private async request(path: string, options?: RequestInit): Promise<Response> {
+  /** `expected` lists error statuses the caller reads as an ordinary answer. */
+  private async request(
+    path: string,
+    options?: RequestInit,
+    expected: number[] = []
+  ): Promise<Response> {
     await this.ensureAuthenticated();
 
     const headers: Record<string, string> = {
@@ -476,7 +478,7 @@ export class FauxBankClient {
       headers,
     });
 
-    if (!response.ok) {
+    if (!response.ok && !(expected.includes(response.status) && (await isDecline(response)))) {
       await this.handleError(response);
     }
 
@@ -497,9 +499,9 @@ export class FauxBankClient {
     }
 
     throw new FauxBankAPIError(
-      errorData.error.code,
-      errorData.error.message,
-      errorData.error.details
+      errorData.code,
+      errorData.message,
+      errorData.details
     );
   }
 
@@ -514,6 +516,12 @@ export class FauxBankClient {
   setSimulationId(simulationId: string): void {
     (this.config as { simulationId: string }).simulationId = simulationId;
   }
+}
+
+/** Whether a refusal is a card decline rather than an error such as a limit. */
+async function isDecline(response: Response): Promise<boolean> {
+  const body = (await response.clone().json().catch(() => null)) as { status?: string } | null;
+  return body?.status === 'DECLINED';
 }
 
 // ============================================================================

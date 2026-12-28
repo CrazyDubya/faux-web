@@ -13,7 +13,9 @@ import {
 import { generateDisputeId, generateKycId, generateUUID } from '../utils/ids';
 import { Errors } from '../utils/errors';
 import { getNow } from '../utils/clock';
+import { accountScope, AccountScope } from './account-scope';
 import { createLedgerService, PostTransactionRequest } from './ledger';
+import { returnable, RETURNABLE_TYPES, withinPayment } from './returns';
 import { FX_POSITION_ACCOUNTS, SYSTEM_ACCOUNTS } from './system-accounts';
 
 /**
@@ -31,7 +33,11 @@ export interface ComplianceService {
     respond_by: string;
   }>;
   getDispute(disputeId: string): Promise<Dispute | null>;
-  listDisputes(options?: { customer_id?: string; status?: DisputeStatus }): Promise<DisputeListing[]>;
+  listDisputes(options?: {
+    customer_id?: string;
+    status?: DisputeStatus;
+    scope?: AccountScope;
+  }): Promise<DisputeListing[]>;
   submitEvidence(disputeId: string, evidence: Record<string, unknown>): Promise<void>;
   resolveDispute(
     disputeId: string,
@@ -87,26 +93,49 @@ export function createComplianceService(db: D1Database): ComplianceService {
 
       // Check if dispute already exists
       const existing = await db
-        .prepare(`SELECT id FROM disputes WHERE transaction_id = ? AND status NOT IN ('RESOLVED_CUSTOMER', 'RESOLVED_MERCHANT')`)
+        .prepare(`SELECT status FROM disputes WHERE transaction_id = ? ORDER BY status LIKE 'RESOLVED%'`)
         .bind(request.transaction_id)
         .first();
 
       if (existing) {
         throw Errors.validationError({
-          transaction_id: ['An open dispute already exists for this transaction'],
+          transaction_id: [
+            String(existing.status).startsWith('RESOLVED')
+              ? 'A dispute about this transaction has already been decided'
+              : 'An open dispute already exists for this transaction',
+          ],
+        });
+      }
+
+      if (!RETURNABLE_TYPES.includes(transaction.type)) {
+        throw Errors.validationError({
+          transaction_id: ['Only a payment, transfer or card purchase can be disputed'],
+        });
+      }
+      const amountDisputed = await returnable(db, transaction);
+      if (amountDisputed <= 0) {
+        throw Errors.validationError({
+          transaction_id: ['This payment has already been returned in full'],
         });
       }
 
       // The dispute belongs to whoever paid.
       const payer = await db
         .prepare(
-          `SELECT c.id, c.type FROM accounts a JOIN customers c ON c.id = a.owner_id WHERE a.id = ?`
+          `SELECT c.id, c.type, c.id = (SELECT owner_id FROM accounts WHERE id = ?) AS paid_self
+           FROM accounts a JOIN customers c ON c.id = a.owner_id WHERE a.id = ?`
         )
-        .bind(transaction.debit_account)
+        .bind(transaction.credit_account, transaction.debit_account)
         .first();
       if (!payer || payer.type === 'SYSTEM') {
         throw Errors.validationError({
           transaction_id: ['Only a payment from a customer account can be disputed'],
+        });
+      }
+
+      if (payer.paid_self && transaction.type !== 'CAPTURE') {
+        throw Errors.validationError({
+          transaction_id: ["A transfer between a customer's own accounts cannot be disputed"],
         });
       }
 
@@ -115,7 +144,10 @@ export function createComplianceService(db: D1Database): ComplianceService {
       const respondBy = new Date(now.getTime() + 10 * 24 * 60 * 60 * 1000); // 10 days
 
       // Issue provisional credit for consumer disputes up to F$500 (Reg E simulation)
-      const provisionalCredit = transaction.amount.value <= 50000 ? transaction.amount : undefined;
+      const provisionalCredit: Amount | undefined =
+        amountDisputed <= 50000
+          ? { value: amountDisputed, currency: transaction.amount.currency }
+          : undefined;
       const creditId = provisionalCredit ? generateUUID() : null;
       const credits: PostTransactionRequest[] = provisionalCredit
         ? [
@@ -128,6 +160,7 @@ export function createComplianceService(db: D1Database): ComplianceService {
               reference: `PROVISIONAL-${disputeId}`,
               memo: 'Provisional credit pending dispute resolution',
               agent_id: agentId,
+              only_if: withinPayment(transaction, provisionalCredit.value),
             },
           ]
         : [];
@@ -139,7 +172,8 @@ export function createComplianceService(db: D1Database): ComplianceService {
               id, transaction_id, customer_id, reason, description, status,
               provisional_credit_amount, provisional_credit_transaction_id,
               respond_by, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+              WHERE NOT EXISTS (SELECT 1 FROM disputes WHERE transaction_id = ?)`
           )
           .bind(
             disputeId,
@@ -152,9 +186,12 @@ export function createComplianceService(db: D1Database): ComplianceService {
             creditId,
             respondBy.toISOString(),
             now.toISOString(),
-            now.toISOString()
+            now.toISOString(),
+            request.transaction_id
           ),
       ]);
+      // Another request opened one first. It holds the credit, if there is one.
+      if (!(await this.getDispute(disputeId))) throw Errors.conflict();
 
       return {
         dispute_id: disputeId,
@@ -177,19 +214,21 @@ export function createComplianceService(db: D1Database): ComplianceService {
       return mapRowToDispute(result);
     },
 
-    async listDisputes(options?: { customer_id?: string; status?: DisputeStatus }) {
+    async listDisputes(options = {}) {
+      const scope = options.scope ?? accountScope(null);
       let query = `SELECT d.*, c.name AS customer_name, t.debit_account_id, t.amount, t.currency
                    FROM disputes d
                    JOIN customers c ON c.id = d.customer_id
-                   JOIN transactions t ON t.id = d.transaction_id WHERE 1=1`;
-      const params: unknown[] = [];
+                   JOIN transactions t ON t.id = d.transaction_id
+                   WHERE ${scope.any('t.debit_account_id', 't.credit_account_id')}`;
+      const params: unknown[] = [...scope.params(2)];
 
-      if (options?.customer_id) {
+      if (options.customer_id) {
         query += ` AND d.customer_id = ?`;
         params.push(options.customer_id);
       }
 
-      if (options?.status) {
+      if (options.status) {
         query += ` AND d.status = ?`;
         params.push(options.status);
       }
@@ -264,8 +303,12 @@ export function createComplianceService(db: D1Database): ComplianceService {
             debit_account: credit.credit_account,
             credit_account: credit.debit_account,
             reference: `REVERSE-PROVISIONAL-${disputeId}`,
-            idempotency_key: `REVERSE-PROVISIONAL-${disputeId}`,
+            idempotency_key: `system:REVERSE-PROVISIONAL-${disputeId}`,
             memo: 'Provisional credit reversed - dispute resolved in merchant favor',
+            only_if: {
+              sql: `(SELECT status FROM disputes WHERE id = ?) NOT LIKE 'RESOLVED%'`,
+              params: [disputeId],
+            },
             parent_transaction_id: credit.id,
             agent_id: agentId,
             allow_overdraft: true,
@@ -273,19 +316,23 @@ export function createComplianceService(db: D1Database): ComplianceService {
         }
       }
 
-      await ledger.postBatch(entries, [
-        db
-          .prepare(
-            `UPDATE disputes SET status = ?, resolution = ?, resolved_at = ?, updated_at = ? WHERE id = ?`
-          )
-          .bind(
-            resolution === 'CUSTOMER' ? 'RESOLVED_CUSTOMER' : 'RESOLVED_MERCHANT',
-            notes || `Resolved in ${resolution.toLowerCase()} favor`,
-            now,
-            now,
-            disputeId
-          ),
-      ]);
+      const decide = db
+        .prepare(
+          `UPDATE disputes SET status = ?, resolution = ?, resolved_at = ?, updated_at = ?
+           WHERE id = ? AND status NOT LIKE 'RESOLVED%'`
+        )
+        .bind(
+          resolution === 'CUSTOMER' ? 'RESOLVED_CUSTOMER' : 'RESOLVED_MERCHANT',
+          notes || `Resolved in ${resolution.toLowerCase()} favor`,
+          now,
+          now,
+          disputeId
+        );
+      if (entries.length > 0) {
+        await ledger.postBatch(entries, [decide]);
+      } else if ((await decide.run()).meta.changes === 0) {
+        throw Errors.conflict();
+      }
     },
 
     async submitKycVerification(request: KycVerificationRequest) {

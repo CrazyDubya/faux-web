@@ -46,7 +46,7 @@ fx.post(
     const service = createFxService(c.env.DB);
     const quote = await service.getQuote(request.quote_id);
     if (!quote) throw Errors.validationError({ quote_id: ['Quote not found'] });
-    return c.json(await withMovementLimits(c, quote.sell_amount, () =>
+    return c.json(await withMovementLimits(c, 'FX_CONVERSION', quote.sell_amount, () =>
         service.executeQuote(request, c.get('agentId'))
       ), 201);
   }

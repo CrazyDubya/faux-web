@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { AccountId, Amount } from './core';
+import { AccountId, Amount, BusinessDateString, IdempotencyKey } from './core';
 
 // =============================================================================
 // EXTERNAL TRANSFERS: ACH AND WIRE
@@ -271,10 +271,10 @@ export const CreateAchTransferRequest = z.object({
   amount: Amount,
   counterparty: Counterparty,
   /** Requested settlement date; rolled forward to the next banking day. */
-  effective_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  effective_date: BusinessDateString.optional(),
   company_entry_description: z.string().max(10).optional(),
   addenda: z.string().max(80).optional(),
-  idempotency_key: z.string().max(128).optional(),
+  idempotency_key: IdempotencyKey.optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
 });
 export type CreateAchTransferRequest = z.infer<typeof CreateAchTransferRequest>;
@@ -293,7 +293,7 @@ export const CreateWireTransferRequest = z.object({
   purpose: z.string().max(256).optional(),
   reference: z.string().max(64).optional(),
   originator_to_beneficiary_info: z.string().max(140).optional(),
-  idempotency_key: z.string().max(128).optional(),
+  idempotency_key: IdempotencyKey.optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
 });
 export type CreateWireTransferRequest = z.infer<typeof CreateWireTransferRequest>;

@@ -8,7 +8,6 @@
 import type {
   Goal,
   GoalType,
-  GoalStatus,
   TimeoutAction,
   PersonaConfig,
 } from '../types/index.js';
