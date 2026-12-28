@@ -25,7 +25,7 @@ function Badge({ className, variant = 'default', size = 'md', ...props }: BadgeP
   return (
     <span
       className={cn(
-        'inline-flex items-center font-medium rounded-full',
+        'inline-flex whitespace-nowrap items-center font-medium rounded-full',
         variants[variant],
         sizes[size],
         className

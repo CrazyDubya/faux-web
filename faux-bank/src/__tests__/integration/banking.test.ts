@@ -122,6 +122,12 @@ describe('cards', () => {
     expect((await bank.call('GET', `/cards/${card.id}`)).status).toBe('CLOSED');
   });
 
+  it('changes only the controls named', async () => {
+    const { card } = await setup({ daily_limit: 60_000, international_allowed: true, blocked_merchant_categories: ['7995'] });
+    const updated = await bank.call('PATCH', `/cards/${card.id}/controls`, { single_transaction_limit: 1_000 });
+    expect(updated.controls).toEqual({ ...card.controls, single_transaction_limit: 1_000 });
+  });
+
   it('does not activate a card by blocking and unblocking it', async () => {
     const { account } = await setup();
     const { card } = await bank.call('POST', '/cards', { account_id: account, product: 'DEBIT', form_factor: 'PHYSICAL', cardholder_name: 'A Q' }, 201);
@@ -397,6 +403,24 @@ describe('loan cycle', () => {
 });
 
 describe('sanctioned customers', () => {
+  it('cannot move money to another account or spend it by card, though the bank still can', async () => {
+    const customer = await bank.customer();
+    const account = await bank.account(customer, 'CH', 100_000);
+    const elsewhere = await bank.account(await bank.customer('Other Person'), 'CH');
+    const merchant = await bank.account(customer, 'MC');
+    const { card } = await bank.call('POST', '/cards', { account_id: account, product: 'DEBIT', cardholder_name: 'A Q' }, 201);
+    await bank.call('POST', `/customers/${customer}/risk-rating`, { risk_rating: 'PROHIBITED', reason: 'Listed' });
+
+    const move = (type: string, status: number) =>
+      bank.call('POST', '/transactions', { type, amount: usd(1_000), debit_account: account, credit_account: elsewhere }, status);
+    await move('TRANSFER', 403);
+    await move('PAYMENT', 403);
+    const declined = await bank.call('POST', '/commercial/merchant/authorize', { merchant_account: merchant, card_token: card.token, amount: usd(1_000) }, 422);
+    expect(declined.decline_reason).toBe('FRAUD_SUSPECTED');
+    expect((await bank.balance(account)).available).toBe(100_000);
+    await move('ADJUSTMENT', 201);
+  });
+
   it('cannot take money out as cash or by conversion', async () => {
     const customer = await bank.customer();
     const dollars = await bank.account(customer, 'SV', 100_000);
@@ -469,6 +493,7 @@ describe('regulatory reporting', () => {
     const { reports } = await bank.call('GET', '/regulatory/sars');
     expect(reports).toHaveLength(1);
     expect(reports[0].activity_type).toBe('STRUCTURING');
+    expect(reports[0].narrative).toContain('totalling F$19,000.00');
     expect((await bank.call('GET', '/regulatory/ctrs')).reports).toHaveLength(0);
   });
 });

@@ -159,7 +159,7 @@ export const AchTransfer = z.object({
 
   agent_id: z.string().optional(),
   idempotency_key: z.string().optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
   created_at: z.string().datetime(),
   updated_at: z.string().datetime(),
 });
@@ -253,7 +253,7 @@ export const WireTransfer = z.object({
 
   agent_id: z.string().optional(),
   idempotency_key: z.string().optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
   created_at: z.string().datetime(),
   updated_at: z.string().datetime(),
 });
@@ -275,7 +275,7 @@ export const CreateAchTransferRequest = z.object({
   company_entry_description: z.string().max(10).optional(),
   addenda: z.string().max(80).optional(),
   idempotency_key: z.string().max(128).optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 });
 export type CreateAchTransferRequest = z.infer<typeof CreateAchTransferRequest>;
 
@@ -294,7 +294,7 @@ export const CreateWireTransferRequest = z.object({
   reference: z.string().max(64).optional(),
   originator_to_beneficiary_info: z.string().max(140).optional(),
   idempotency_key: z.string().max(128).optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 });
 export type CreateWireTransferRequest = z.infer<typeof CreateWireTransferRequest>;
 

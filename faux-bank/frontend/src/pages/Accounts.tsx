@@ -3,13 +3,14 @@ import { useNavigate } from 'react-router-dom'
 import { Plus } from 'lucide-react'
 import { api } from '@/api/client'
 import { PageHeader } from '@/components/layout/Header'
+import { CustomerPicker } from '@/components/Pickers'
 import {
   Badge, Button, Filters, FormModal, Input, Listing, Pager, SearchInput, Select, StatusBadge, TableCell, TableRow,
 } from '@/components/ui'
-import { useDebounced, usePagedQuery, useQuery } from '@/hooks/useQuery'
+import { useDebounced, usePagedQuery } from '@/hooks/useQuery'
 import { ACCOUNT_TYPES, CURRENCY_OPTIONS, OPENABLE, segmentOptions, typeOptions } from '@/lib/accounts'
 import { formatAmount, formatDate, toCents } from '@/lib/utils'
-import type { Account, AccountType, Customer, Page } from '@/types'
+import type { Account, AccountType, Page } from '@/types'
 
 const STATUSES = [
   { value: '', label: 'All statuses' },
@@ -82,11 +83,6 @@ export function Accounts() {
 
 function OpenAccount({ onClose, onOpened }: { onClose: () => void; onOpened: (id: string) => void }) {
   const [type, setType] = useState<AccountType>('CH')
-  const [search, setSearch] = useState('')
-  const { data, loading, error } = useQuery<{ customers: Customer[] }>(
-    `/customers?status=ACTIVE&limit=50&q=${encodeURIComponent(useDebounced(search))}`
-  )
-  const customers = data?.customers.filter((customer) => customer.type !== 'SYSTEM') ?? []
 
   return (
     <FormModal
@@ -107,15 +103,7 @@ function OpenAccount({ onClose, onOpened }: { onClose: () => void; onOpened: (id
         onOpened(account.id)
       }}
     >
-      <Input label="Find customer" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Name, email or ID" />
-      <Select
-        label="Customer"
-        name="owner"
-        required
-        error={error ?? undefined}
-        hint={!loading && customers.length === 0 ? 'No match. Add the customer on the Customers page first.' : undefined}
-        options={customers.map((customer) => ({ value: customer.id, label: `${customer.name} (${customer.id})` }))}
-      />
+      <CustomerPicker name="owner" />
       <div className="grid grid-cols-2 gap-4">
         <Select label="Type" value={type} onChange={(e) => setType(e.target.value as AccountType)} options={typeOptions(Object.keys(OPENABLE))} />
         <Select label="Segment" name="segment" options={segmentOptions(OPENABLE[type]!)} />

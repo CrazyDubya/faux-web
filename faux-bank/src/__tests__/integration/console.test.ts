@@ -227,6 +227,12 @@ describe('console endpoints', () => {
     expect((await bank.call('GET', '/testing/network/failures')).failures).toHaveLength(0);
   });
 
+  it('names the field at fault in a bad request', async () => {
+    const error = await bank.call('POST', '/transactions/cash', { account_id: 'nope', type: 'DEPOSIT', amount: { value: 'x' } }, 400);
+    expect(error.code).toBe('FB-0001');
+    expect(Object.keys(error.details.validation_errors)).toEqual(['account_id', 'amount.value']);
+  });
+
   it('applies a changed fee to the next wire', async () => {
     const account = await bank.account(await bank.customer(), 'SV', 100_000);
     await bank.call('PATCH', '/operations/config', { wire_domestic_fee: 100 });

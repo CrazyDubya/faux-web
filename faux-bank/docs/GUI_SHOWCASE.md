@@ -32,6 +32,10 @@ Add individuals and businesses, and record their identity checks. New names are 
 
 ![Customers](screenshots/customers.png)
 
+A customer's page has their accounts, risk rating and, for a business, the people who own and run it. A prohibited rating stops the customer's money from moving.
+
+![One customer](screenshots/customer-detail.png)
+
 ## Accounts
 
 Search, filter and open accounts.
@@ -48,6 +52,39 @@ An account's page has its balances, history and statements, and lets you transfe
 The whole ledger, with search, filters and a CSV export of the page on screen.
 
 ![Transactions](screenshots/transactions.png)
+
+## Transfers
+
+Send or collect money by ACH, which settles on the next banking day once the end-of-day jobs run, or send a wire, which settles at once.
+
+![ACH transfers](screenshots/transfers.png)
+
+A wire to someone whose name resembles one on the sanctions list is held until you decide whether it is the same person.
+
+![Wires](screenshots/wires.png)
+
+## Cards
+
+Issue debit, credit and prepaid cards. The full number is shown once, when the card is issued.
+
+![Cards](screenshots/cards.png)
+
+Each card has its own limits, PIN and places it works, and can be blocked or replaced.
+
+![Managing a card](screenshots/card-manage.png)
+
+## Loans
+
+Price and create loans, take payments, quote a payoff, and manage escrow for tax and insurance.
+
+![Loans](screenshots/loans.png)
+![One loan](screenshots/loan-detail.png)
+
+## Exchange
+
+Get a price for a conversion, held for 90 seconds, and accept it.
+
+![Exchange](screenshots/exchange.png)
 
 ## Merchant
 
@@ -68,9 +105,16 @@ Review identity documents, and open and decide payment disputes. The simulation 
 ![KYC reviews](screenshots/compliance.png)
 ![Disputes](screenshots/compliance-disputes.png)
 
+## Regulatory
+
+File the cash and suspicious activity reports that the end-of-day jobs raise, or report activity yourself. Names can be checked against the simulated sanctions list.
+
+![Cash reports](screenshots/regulatory.png)
+![Sanctions checks](screenshots/sanctions.png)
+
 ## Testing
 
-Move the bank's clock forward, with or without the end-of-day jobs, make a payment network fail, or reset the bank.
+Move the bank's clock forward, with or without the end-of-day jobs, run a single job, make a payment network fail, or reset the bank.
 
 ![Testing](screenshots/testing.png)
 ![End-of-day jobs](screenshots/testing-jobs.png)
@@ -86,7 +130,3 @@ Change fees and exchange rates.
 | Dashboard | Accounts |
 |---|---|
 | ![Dashboard on a phone](screenshots/dashboard-mobile.png) | ![Accounts on a phone](screenshots/accounts-mobile.png) |
-
-## Not in the console yet
-
-Card issuing, ACH, wires, loans, currency conversion and regulatory reports are available through the API only.

@@ -6,7 +6,14 @@ import {
   Accounts,
   AccountDetail,
   Customers,
+  CustomerDetail,
   Transactions,
+  Cards,
+  Transfers,
+  Loans,
+  LoanDetail,
+  Exchange,
+  Regulatory,
   Merchant,
   Agents,
   Compliance,
@@ -25,9 +32,16 @@ function App() {
         <Route element={<Layout />}>
           <Route path="/" element={<Dashboard />} />
           <Route path="/customers" element={<Customers />} />
+          <Route path="/customers/:customerId" element={<CustomerDetail />} />
           <Route path="/accounts" element={<Accounts />} />
           <Route path="/accounts/:accountId" element={<AccountDetail />} />
           <Route path="/transactions" element={<Transactions />} />
+          <Route path="/transfers" element={<Transfers />} />
+          <Route path="/cards" element={<Cards />} />
+          <Route path="/loans" element={<Loans />} />
+          <Route path="/loans/:loanId" element={<LoanDetail />} />
+          <Route path="/exchange" element={<Exchange />} />
+          <Route path="/regulatory" element={<Regulatory />} />
           <Route path="/merchant" element={<Merchant />} />
           <Route path="/agents" element={<Agents />} />
           <Route path="/compliance" element={<Compliance />} />

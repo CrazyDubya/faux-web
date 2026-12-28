@@ -181,8 +181,8 @@ describe('Zod Schema Validation - AccountId', () => {
     const result = AccountId.safeParse('INVALID-ID');
     expect(result.success).toBe(false);
     if (!result.success) {
-      expect(result.error.errors[0].message).toContain('Invalid account ID format');
-      expect(result.error.errors[0].message).toContain('XX-XXXX-XXXXXXXX-XX');
+      expect(result.error.issues[0].message).toContain('Invalid account ID format');
+      expect(result.error.issues[0].message).toContain('XX-XXXX-XXXXXXXX-XX');
     }
   });
 });

@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { zValidator } from '@hono/zod-validator';
+import { zValidator } from '../middleware/validate';
 import { z } from 'zod';
 import {
   CashTransactionRequest,
@@ -47,6 +47,14 @@ transactions.post(
         return errorResponse(c, Errors.insufficientPermissions(
           'Agent does not have access to the specified accounts'
         ));
+      }
+
+      // Fees and adjustments are the bank's own entries and always allowed.
+      if (request.type === 'TRANSFER' || request.type === 'PAYMENT') {
+        const payer = await createLedgerService(c.env.DB).getAccount(request.debit_account);
+        if (payer && (await createCustomerService(c.env.DB).isBarred(payer.owner_id))) {
+          throw Errors.transactionBlocked('The paying customer may not move money');
+        }
       }
 
       const transaction = await withMovementLimits(c, request.amount.value, () =>

@@ -115,7 +115,7 @@ export const Loan = z.object({
   delinquency_bucket: DelinquencyBucket.default('CURRENT'),
   payments_made: z.number().int().nonnegative().default(0),
 
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
   created_at: z.string().datetime(),
   updated_at: z.string().datetime(),
   closed_at: z.string().datetime().optional(),
@@ -215,7 +215,7 @@ export const OriginateLoanRequest = z.object({
       annual_insurance: z.number().int().nonnegative().default(0),
     })
     .optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 });
 export type OriginateLoanRequest = z.infer<typeof OriginateLoanRequest>;
 

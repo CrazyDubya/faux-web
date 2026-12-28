@@ -20,6 +20,7 @@ import {
   STRUCTURING_BAND_FLOOR,
   SCREENING_MATCH_THRESHOLD,
   OFAC_REPORTING_DEADLINE_DAYS,
+  formatAmount,
 } from '../types';
 import {
   generateCtrId,
@@ -595,7 +596,7 @@ export function createRegulatoryService(db: D1Database): RegulatoryService {
         const narrative =
           `Detected ${suspect.transactionIds.length} cash transactions between ` +
           `${sortedDates[0]} and ${sortedDates[sortedDates.length - 1]}, each individually below the ` +
-          `currency transaction reporting threshold but totalling ${suspect.total} across ` +
+          `currency transaction reporting threshold but totalling ${formatAmount({ value: suspect.total, currency: suspect.currency }).display} across ` +
           `${suspect.accountIds.size} account(s). The pattern is consistent with structuring ` +
           `to evade the reporting requirement.`;
 
