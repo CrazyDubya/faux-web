@@ -45,7 +45,7 @@ export interface CommerceClient {
 
 /** Talks to a running shop through its conversation API. */
 export class HttpCommerceClient implements CommerceClient {
-  private readonly customerId = `sim-${crypto.randomUUID()}`;
+  private token = '';
   private sessionId = '';
 
   constructor(private readonly baseUrl: string) {}
@@ -55,24 +55,35 @@ export class HttpCommerceClient implements CommerceClient {
   }
 
   async sendMessage(sessionId: string, message: string): Promise<string> {
-    const response = await fetch(`${this.baseUrl.replace(/\/+$/, '')}/api/conversation`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        customerId: this.customerId,
-        message,
-        ...(sessionId ? { sessionId } : {}),
-      }),
-    });
-    if (!response.ok) {
-      throw new Error(`The shop answered ${response.status}: ${(await response.text()).slice(0, 200)}`);
+    if (!this.token) {
+      const { token } = await this.post('/api/customers', {});
+      if (typeof token !== 'string') throw new Error('The shop registered a customer without a token');
+      this.token = token;
     }
-    const reply = (await response.json()) as { sessionId?: unknown; message?: unknown };
+    const reply = await this.post('/api/conversation', {
+      message,
+      ...(sessionId ? { sessionId } : {}),
+    });
     if (typeof reply.message !== 'string' || typeof reply.sessionId !== 'string') {
       throw new Error('The shop sent a reply without a message or session');
     }
     this.sessionId = reply.sessionId;
     return reply.message;
+  }
+
+  private async post(path: string, body: object): Promise<Record<string, unknown>> {
+    const response = await fetch(this.baseUrl.replace(/\/+$/, '') + path, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      throw new Error(`The shop answered ${response.status}: ${(await response.text()).slice(0, 200)}`);
+    }
+    return (await response.json()) as Record<string, unknown>;
   }
 }
 

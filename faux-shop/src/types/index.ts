@@ -78,4 +78,6 @@ export interface Env {
   IMAGES: R2Bucket;
   ANTHROPIC_API_KEY: string;
   ENVIRONMENT?: string;
+  /** Secret for operators, who can give an existing customer a new token. */
+  ADMIN_TOKEN?: string;
 }

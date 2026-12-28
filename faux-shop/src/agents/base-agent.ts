@@ -4,6 +4,7 @@ import type { Env } from '../types';
 import type { AssembledContext } from '../session/context-assembly';
 import type { ProposedAction, ValidationResult } from '../types/validation';
 import { actionValidator } from '../validation/action-validator';
+import { askClaude, ClaudeRefusal } from './claude';
 import type { Logger } from '../observability/logger';
 
 export interface AgentResponse {
@@ -18,8 +19,8 @@ export interface AgentResponse {
 export interface AgentConfig {
   agentId: string;
   systemPrompt: string;
+  /** Room for thinking as well as the reply. */
   maxTokens: number;
-  temperature: number;
 }
 
 export abstract class BaseAgent {
@@ -39,21 +40,28 @@ export abstract class BaseAgent {
     const messages = this.buildMessages(context, userMessage);
 
     // Call Claude
-    const response = await this.anthropic.messages.create({
-      model: 'claude-sonnet-4-20250514',
-      max_tokens: this.config.maxTokens,
-      system: systemPrompt,
-      messages,
-    });
-
-    // Extract response content
-    const content = response.content[0];
-    if (content.type !== 'text') {
-      throw new Error('Unexpected response type from Claude');
+    let text: string;
+    try {
+      text = await askClaude(this.anthropic, {
+        system: systemPrompt,
+        messages,
+        maxTokens: this.config.maxTokens,
+      });
+    } catch (error) {
+      if (!(error instanceof ClaudeRefusal)) throw error;
+      this.logger.security('model_refused', { agentId: this.config.agentId });
+      return {
+        message: "I'm not able to help with that request. Our team will take a look.",
+        proposedActions: [],
+        validationResults: [],
+        confidence: 0,
+        needsEscalation: true,
+        escalationReason: 'Claude declined to answer',
+      };
     }
 
     // Parse structured response
-    const parsed = this.parseResponse(content.text);
+    const parsed = this.parseResponse(text);
 
     // Validate all proposed actions
     const validationResults: ValidationResult[] = [];

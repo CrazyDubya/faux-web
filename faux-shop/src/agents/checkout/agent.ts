@@ -44,8 +44,7 @@ export class CheckoutAgent extends BaseAgent {
     super(env, {
       agentId: 'checkout',
       systemPrompt: CHECKOUT_PROMPT,
-      maxTokens: 1024,
-      temperature: 0.5, // More deterministic for checkout
+      maxTokens: 8000,
     }, logger);
     this.pricingService = new PricingService(env);
   }

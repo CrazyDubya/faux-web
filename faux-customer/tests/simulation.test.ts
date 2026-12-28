@@ -22,9 +22,11 @@ const purchase = (turns = 3) =>
 
 describe('commerce endpoint', () => {
   it('holds the conversation with the shop it was given, in one session', async () => {
-    const requests: { url: string; body: Record<string, unknown> }[] = [];
+    const requests: { url: string; authorization: string | null; body: Record<string, unknown> }[] = [];
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-      requests.push({ url, body: JSON.parse(init.body as string) });
+      if (url === 'http://shop.test/api/customers') return Response.json({ customerId: 'c', token: 'mine' });
+      const authorization = new Headers(init.headers).get('Authorization');
+      requests.push({ url, authorization, body: JSON.parse(init.body as string) });
       return Response.json({ sessionId: 's1', message: 'Tell me more.' });
     });
     const result = await new SimulationRunner({ commerceEndpoint: 'http://shop.test/' }).runScenario(purchase());
@@ -33,7 +35,7 @@ describe('commerce endpoint', () => {
     expect(requests[0]!.url).toBe('http://shop.test/api/conversation');
     expect(requests[0]!.body).not.toHaveProperty('sessionId');
     for (const later of requests.slice(1)) {
-      expect(later.body).toMatchObject({ sessionId: 's1', customerId: requests[0]!.body.customerId });
+      expect(later).toMatchObject({ authorization: 'Bearer mine', body: { sessionId: 's1' } });
     }
     expect(result.conversation?.messages.some((m) => m.content === 'Tell me more.')).toBe(true);
   });

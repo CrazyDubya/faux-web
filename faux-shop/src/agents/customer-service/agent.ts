@@ -39,8 +39,7 @@ export class CustomerServiceAgent extends BaseAgent {
     super(env, {
       agentId: 'customer_service',
       systemPrompt: CUSTOMER_SERVICE_PROMPT,
-      maxTokens: 1024,
-      temperature: 0.7,
+      maxTokens: 8000,
     }, logger);
   }
 

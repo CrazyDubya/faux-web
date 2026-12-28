@@ -106,13 +106,22 @@ npm run typecheck
 
 ## API Endpoints
 
+Customers sign in with a token, sent as `Authorization: Bearer {token}`. Only `/health`, `/api/pricing` and `/api/promotions` work without one.
+
+### POST /api/customers
+
+Opens a customer record and returns `{ "customerId", "token" }`. The token is shown only once.
+
+### POST /api/customers/:customerId/token
+
+Replaces a customer's token, for one who lost it. Needs `X-Admin-Token`, set with `wrangler secret put ADMIN_TOKEN`.
+
 ### POST /api/conversation
 
 Main conversation endpoint for all customer interactions.
 
 ```json
 {
-  "customerId": "uuid",
   "sessionId": "uuid (optional)",
   "message": "string",
   "workflow": "generation|customer_service|checkout|browsing (optional)"
@@ -125,11 +134,11 @@ Read-only current pricing and promotions.
 
 ### GET /api/session/:sessionId
 
-Get session info (for debugging).
+Get your own session's info (for debugging).
 
 ### GET /api/customer/:customerId
 
-Get customer profile summary.
+Get your own profile summary.
 
 ## Development
 
@@ -149,6 +158,10 @@ wrangler d1 create nano-banana-db
 # Initialize schema
 npm run db:setup
 ```
+
+A database created before customers had tokens needs `ALTER TABLE customers ADD COLUMN token_hash TEXT` and `CREATE UNIQUE INDEX idx_customers_token ON customers(token_hash)`.
+
+Set the Claude API key with `wrangler secret put ANTHROPIC_API_KEY`.
 
 ### Testing
 

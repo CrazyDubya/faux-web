@@ -65,7 +65,7 @@ export class CustomerAgent {
 
   constructor(config: CustomerAgentConfig) {
     this.persona = config.persona;
-    this.model = config.model ?? 'claude-sonnet-4-20250514';
+    this.model = config.model ?? 'claude-sonnet-5-6';
     this.simulationId = config.simulationId ?? generateSimulationId();
 
     // Initialize managers
@@ -284,13 +284,18 @@ export class CustomerAgent {
     try {
       const response = await this.claude.messages.create({
         model: this.model,
-        max_tokens: 500,
+        max_tokens: 4000, // thinking counts toward this
+        output_config: { effort: 'low' },
         system: systemPrompt,
         messages: [{ role: 'user', content: userPrompt }],
       });
 
       const textBlock = response.content.find((block) => block.type === 'text');
-      return textBlock?.type === 'text' ? textBlock.text : '';
+      // Declined, or cut off while thinking
+      if (textBlock?.type !== 'text' || !textBlock.text.trim()) {
+        return this.generateFallbackMessage(context);
+      }
+      return textBlock.text;
     } catch (error) {
       console.error('Error generating message with Claude:', error);
       return this.generateFallbackMessage(context);
