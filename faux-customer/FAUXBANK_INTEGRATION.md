@@ -1,5 +1,8 @@
 # fauxBank Integration Guide for fauxCustomer
 
+> The API examples below predate the bank in this repository and differ from it in endpoints and field names.
+> `src/clients/fauxbank.ts` is tested against the real bank; see also [its README](../faux-bank/README.md).
+
 This guide provides practical information for integrating fauxCustomer agents with the fauxBank platform.
 
 ## Quick Start

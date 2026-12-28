@@ -7,7 +7,6 @@
 
 import type {
   EmotionalState,
-  EmotionalTrend,
   SystemEvent,
   SystemEventType,
   PersonaConfig,

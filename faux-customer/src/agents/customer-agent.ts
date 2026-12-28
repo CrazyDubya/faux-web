@@ -18,11 +18,10 @@ import type {
 import {
   generateMessageId,
   generateSimulationId,
-  createEmotionalState,
 } from '../types/index.js';
 import { EmotionalStateManager, analyzeResponse, createSystemEvent } from '../models/emotional-state.js';
-import { GoalManager, createGoalFromTemplate } from '../models/goal-manager.js';
-import { TacticSelector, getTacticPromptContext, TACTICS } from '../tactics/index.js';
+import { GoalManager } from '../models/goal-manager.js';
+import { TacticSelector, getTacticPromptContext } from '../tactics/index.js';
 import { sampleBehavior } from '../personas/index.js';
 
 // ============================================================================
@@ -32,9 +31,9 @@ import { sampleBehavior } from '../personas/index.js';
 export interface CustomerAgentConfig {
   persona: PersonaConfig;
   goals: Goal[];
-  anthropicApiKey?: string;
-  model?: string;
-  simulationId?: string;
+  anthropicApiKey?: string | undefined;
+  model?: string | undefined;
+  simulationId?: string | undefined;
   commerceEndpoint?: string;
 }
 
@@ -605,6 +604,9 @@ Generate your next message as this customer would write it. Just the message, no
         this.goalManager.completeGoal(primaryGoal.id);
       }
     }
+
+    // A goal reached on the last attempt is still reached
+    if (this.goalManager.getPrimaryGoal()?.id !== primaryGoal.id) return;
 
     // Increment attempts
     this.goalManager.incrementAttempts(primaryGoal.id);

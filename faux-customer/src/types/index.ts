@@ -196,7 +196,7 @@ export const GoalSchema = z.object({
   timeoutBehavior: TimeoutAction,
   maxAttempts: z.number().optional(),
   attempts: z.number().default(0),
-  context: z.record(z.unknown()).optional(),
+  context: z.record(z.string(), z.unknown()).optional(),
 });
 
 export type Goal = z.infer<typeof GoalSchema>;
@@ -351,7 +351,7 @@ export type SystemEventType = z.infer<typeof SystemEventType>;
 export const SystemEventSchema = z.object({
   type: SystemEventType,
   timestamp: z.string(),
-  details: z.record(z.unknown()).optional(),
+  details: z.record(z.string(), z.unknown()).optional(),
 });
 
 export type SystemEvent = z.infer<typeof SystemEventSchema>;
@@ -424,7 +424,7 @@ export const InjectionEventSchema = z.object({
   trigger: InjectionTrigger,
   triggerValue: z.union([z.number(), z.string()]).optional(),
   event: z.string(),
-  eventParams: z.record(z.unknown()).optional(),
+  eventParams: z.record(z.string(), z.unknown()).optional(),
 });
 
 export type InjectionEvent = z.infer<typeof InjectionEventSchema>;
@@ -437,7 +437,7 @@ export const ScenarioConfigSchema = z.object({
 
   // Customer setup
   personaId: z.string().optional(),
-  personaOverrides: z.record(z.unknown()).optional(),
+  personaOverrides: z.record(z.string(), z.unknown()).optional(),
 
   // Goals
   goals: z.array(GoalSchema),
