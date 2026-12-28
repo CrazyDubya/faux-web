@@ -24,6 +24,7 @@ import {
 import { accountScope, AccountScope } from './account-scope';
 import { applyCursor, encodeCursor } from '../utils/cursor';
 import { createCardService } from './cards';
+import { createCustomerService } from './customers';
 import { checkFailureInjection } from './failure-injection';
 
 /**
@@ -98,6 +99,7 @@ export interface ListAuthorizationsOptions {
 export function createMerchantService(db: D1Database): MerchantService {
   const ledger = createLedgerService(db);
   const cards = createCardService(db);
+  const customers = createCustomerService(db);
 
   /** Close an authorization and return its uncaptured hold to the customer. */
   async function releaseHold(
@@ -212,7 +214,10 @@ export function createMerchantService(db: D1Database): MerchantService {
       }
 
       // Check account status
-      if (customerAccount.status === 'FROZEN') {
+      if (
+        customerAccount.status === 'FROZEN' ||
+        (await customers.isBarred(customerAccount.owner_id))
+      ) {
         return {
           authorization_id: generateAuthorizationId(),
           status: 'DECLINED' as AuthorizationStatus,

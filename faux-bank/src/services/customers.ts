@@ -82,6 +82,8 @@ export interface CustomerService {
   checkBeneficialOwnership(customerId: string): Promise<BeneficialOwnershipCheck>;
   /** Throws unless the customer has cleared CIP and is not prohibited. */
   assertCanTransact(customerId: string): Promise<CustomerProfile>;
+  /** Whether a prohibited rating or a closed or suspended profile bars all movement. */
+  isBarred(customerId: string): Promise<boolean>;
 }
 
 export function createCustomerService(db: D1Database): CustomerService {
@@ -514,6 +516,11 @@ export function createCustomerService(db: D1Database): CustomerService {
         owner_count: owners.length,
         issues,
       };
+    },
+
+    async isBarred(customerId: string) {
+      const customer = await this.getCustomer(customerId);
+      return !customer || customer.risk_rating === 'PROHIBITED' || customer.status !== 'ACTIVE';
     },
 
     async assertCanTransact(customerId: string) {

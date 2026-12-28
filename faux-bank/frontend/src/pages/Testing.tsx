@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { AlertTriangle, Clock, FastForward, RotateCcw, Trash2, Zap } from 'lucide-react'
+import { AlertTriangle, Clock, FastForward, Play, RotateCcw, Trash2, Zap } from 'lucide-react'
 import { api } from '@/api/client'
 import { PageHeader } from '@/components/layout/Header'
 import {
@@ -185,11 +185,45 @@ export function Testing() {
   )
 }
 
+const JOBS = [
+  'EXPIRE_AUTHORIZATIONS', 'EXPIRE_CARDS', 'PROCESS_ACH_BATCHES', 'SETTLE_MERCHANTS', 'ACCRUE_INTEREST',
+  'ADVANCE_LOAN_CYCLE', 'AGGREGATE_CTR', 'DETECT_STRUCTURING', 'CAPITALIZE_INTEREST', 'ASSESS_MONTHLY_FEES',
+  'GENERATE_STATEMENTS',
+]
+
 function Jobs() {
+  const [running, setRunning] = useState(false)
   const { data, loading, error } = useQuery<{ runs: JobRun[] }>('/operations/jobs?limit=100')
   const runs = data?.runs ?? []
   return (
-    <Listing
+    <div className="space-y-4">
+      <div className="flex justify-end">
+        <Button variant="outline" onClick={() => setRunning(true)}><Play className="h-4 w-4" />Run a job</Button>
+      </div>
+      {running && (
+        <FormModal
+          title="Run a job"
+          description="For a day that has already ended"
+          submitLabel="Run job"
+          onClose={() => setRunning(false)}
+          onSubmit={async (value) => {
+            const run = await api.post<JobRun>('/operations/jobs', {
+              job_name: value('job'),
+              business_date: value('day'),
+              force: value('again') === 'on',
+            })
+            if (run.status === 'FAILED') throw new Error(run.error ?? 'The job failed')
+          }}
+        >
+          <Select label="Job" name="job" options={JOBS.map((value) => ({ value, label: humanize(value) }))} />
+          <Input label="Day" name="day" type="date" hint="Blank means the last day that ended" />
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" name="again" className="rounded border-slate-300 text-purple-600 focus:ring-purple-500" />
+            Run it even if it already finished for that day
+          </label>
+        </FormModal>
+      )}
+      <Listing
       columns={['Day', 'Job', 'Records>', 'Failed>', 'Status', 'Error']}
       loading={loading}
       error={error}
@@ -206,6 +240,7 @@ function Jobs() {
           <TableCell className="text-xs text-slate-500">{run.error}</TableCell>
         </TableRow>
       ))}
-    </Listing>
+      </Listing>
+    </div>
   )
 }

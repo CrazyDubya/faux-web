@@ -383,3 +383,19 @@ export interface Screening {
   review_notes?: string
   created_at: string
 }
+
+export interface BeneficialOwner {
+  id: string
+  kind: 'OWNERSHIP' | 'CONTROL'
+  legal_first_name: string
+  legal_last_name: string
+  ownership_bps: number
+  title?: string
+  verified: boolean
+}
+
+export interface OwnershipCheck {
+  complete: boolean
+  total_ownership_bps: number
+  issues: string[]
+}

@@ -49,6 +49,14 @@ transactions.post(
         ));
       }
 
+      // Fees and adjustments are the bank's own entries and always allowed.
+      if (request.type === 'TRANSFER' || request.type === 'PAYMENT') {
+        const payer = await createLedgerService(c.env.DB).getAccount(request.debit_account);
+        if (payer && (await createCustomerService(c.env.DB).isBarred(payer.owner_id))) {
+          throw Errors.transactionBlocked('The paying customer may not move money');
+        }
+      }
+
       const transaction = await withMovementLimits(c, request.amount.value, () =>
         createLedgerService(c.env.DB).postTransaction({ ...request, agent_id: agentId })
       );

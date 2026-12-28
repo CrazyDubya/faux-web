@@ -1,5 +1,6 @@
 export { Dashboard } from './Dashboard'
 export { Connect } from './Connect'
+export { CustomerDetail } from './CustomerDetail'
 export { Customers } from './Customers'
 export { Accounts } from './Accounts'
 export { AccountDetail } from './AccountDetail'

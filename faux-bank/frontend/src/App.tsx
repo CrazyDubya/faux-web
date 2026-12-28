@@ -6,6 +6,7 @@ import {
   Accounts,
   AccountDetail,
   Customers,
+  CustomerDetail,
   Transactions,
   Cards,
   Transfers,
@@ -31,6 +32,7 @@ function App() {
         <Route element={<Layout />}>
           <Route path="/" element={<Dashboard />} />
           <Route path="/customers" element={<Customers />} />
+          <Route path="/customers/:customerId" element={<CustomerDetail />} />
           <Route path="/accounts" element={<Accounts />} />
           <Route path="/accounts/:accountId" element={<AccountDetail />} />
           <Route path="/transactions" element={<Transactions />} />

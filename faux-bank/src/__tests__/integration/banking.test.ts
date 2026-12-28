@@ -403,6 +403,24 @@ describe('loan cycle', () => {
 });
 
 describe('sanctioned customers', () => {
+  it('cannot move money to another account or spend it by card, though the bank still can', async () => {
+    const customer = await bank.customer();
+    const account = await bank.account(customer, 'CH', 100_000);
+    const elsewhere = await bank.account(await bank.customer('Other Person'), 'CH');
+    const merchant = await bank.account(customer, 'MC');
+    const { card } = await bank.call('POST', '/cards', { account_id: account, product: 'DEBIT', cardholder_name: 'A Q' }, 201);
+    await bank.call('POST', `/customers/${customer}/risk-rating`, { risk_rating: 'PROHIBITED', reason: 'Listed' });
+
+    const move = (type: string, status: number) =>
+      bank.call('POST', '/transactions', { type, amount: usd(1_000), debit_account: account, credit_account: elsewhere }, status);
+    await move('TRANSFER', 403);
+    await move('PAYMENT', 403);
+    const declined = await bank.call('POST', '/commercial/merchant/authorize', { merchant_account: merchant, card_token: card.token, amount: usd(1_000) }, 422);
+    expect(declined.decline_reason).toBe('FRAUD_SUSPECTED');
+    expect((await bank.balance(account)).available).toBe(100_000);
+    await move('ADJUSTMENT', 201);
+  });
+
   it('cannot take money out as cash or by conversion', async () => {
     const customer = await bank.customer();
     const dollars = await bank.account(customer, 'SV', 100_000);

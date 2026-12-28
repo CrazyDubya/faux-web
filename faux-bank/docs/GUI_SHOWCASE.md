@@ -32,6 +32,10 @@ Add individuals and businesses, and record their identity checks. New names are 
 
 ![Customers](screenshots/customers.png)
 
+A customer's page has their accounts, risk rating and, for a business, the people who own and run it. A prohibited rating stops the customer's money from moving.
+
+![One customer](screenshots/customer-detail.png)
+
 ## Accounts
 
 Search, filter and open accounts.
@@ -110,7 +114,7 @@ File the cash and suspicious activity reports that the end-of-day jobs raise, or
 
 ## Testing
 
-Move the bank's clock forward, with or without the end-of-day jobs, make a payment network fail, or reset the bank.
+Move the bank's clock forward, with or without the end-of-day jobs, run a single job, make a payment network fail, or reset the bank.
 
 ![Testing](screenshots/testing.png)
 ![End-of-day jobs](screenshots/testing-jobs.png)
@@ -126,7 +130,3 @@ Change fees and exchange rates.
 | Dashboard | Accounts |
 |---|---|
 | ![Dashboard on a phone](screenshots/dashboard-mobile.png) | ![Accounts on a phone](screenshots/accounts-mobile.png) |
-
-## Not in the console yet
-
-Beneficial owners and risk ratings of customers, and running a single end-of-day job, are available through the API only.

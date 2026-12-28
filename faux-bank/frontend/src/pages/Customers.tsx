@@ -1,7 +1,9 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import { ShieldCheck, UserPlus } from 'lucide-react'
 import { api } from '@/api/client'
 import { PageHeader } from '@/components/layout/Header'
+import { VerifyIdentity } from '@/components/VerifyIdentity'
 import {
   Button, Filters, FormModal, Input, Listing, Pager, SearchInput, Select, StatusBadge, TableCell, TableRow,
 } from '@/components/ui'
@@ -55,7 +57,7 @@ export function Customers() {
         {customers.map((customer) => (
           <TableRow key={customer.id}>
             <TableCell>
-              <p className="font-medium">{customer.name}</p>
+              <Link to={`/customers/${customer.id}`} className="font-medium text-purple-700 hover:underline">{customer.name}</Link>
               <p className="whitespace-nowrap font-mono text-xs text-slate-500">{customer.id}</p>
             </TableCell>
             <TableCell>{humanize(customer.type)}</TableCell>
@@ -139,44 +141,4 @@ const ENTITY_TYPES = [
   { value: 'SOLE_PROPRIETORSHIP', label: 'Sole proprietorship' },
   { value: 'NONPROFIT', label: 'Nonprofit' },
   { value: 'TRUST', label: 'Trust' },
-]
-
-function VerifyIdentity({ customer, onClose }: { customer: Customer; onClose: () => void }) {
-  return (
-    <FormModal
-      title="Verify identity"
-      description={`Record the identity check for ${customer.name}`}
-      submitLabel="Save result"
-      onClose={onClose}
-      onSubmit={(value) =>
-        api.post(`/customers/${customer.id}/cip`, {
-          verified: value('result') === 'verified',
-          identification: {
-            type: value('type'),
-            issuing_region: value('region'),
-            last4: value('last4'),
-          },
-          notes: value('notes'),
-        })
-      }
-    >
-      <Select label="Document" name="type" options={DOCUMENTS} />
-      <div className="grid grid-cols-2 gap-4">
-        <Input label="Issued by" name="region" placeholder="NY" required />
-        <Input label="Last 4 of number" name="last4" minLength={4} maxLength={4} required />
-      </div>
-      <Select
-        label="Result"
-        name="result"
-        options={[{ value: 'verified', label: 'Identity verified' }, { value: 'failed', label: 'Could not verify' }]}
-      />
-      <Input label="Notes" name="notes" />
-    </FormModal>
-  )
-}
-
-const DOCUMENTS = [
-  { value: 'PASSPORT', label: 'Passport' },
-  { value: 'DRIVERS_LICENSE', label: "Driver's license" },
-  { value: 'STATE_ID', label: 'State ID' },
 ]
