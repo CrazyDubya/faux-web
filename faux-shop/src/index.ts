@@ -3,7 +3,16 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import type { Env } from './types';
 import { Logger } from './observability/logger';
-import { ConversationRouter, type ConversationRequest } from './router/conversation-router';
+import { ConversationRouter } from './router/conversation-router';
+import { DEFAULT_PRICING_CONFIG, type PricingConfig } from './types/pricing';
+import { z } from 'zod';
+
+const ConversationBody = z.object({
+  sessionId: z.string().max(64).optional(),
+  customerId: z.string().min(1).max(64),
+  message: z.string().min(1),
+  workflow: z.enum(['generation', 'customer_service', 'checkout', 'browsing']).optional(),
+});
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -41,20 +50,16 @@ app.post('/api/conversation', async (c) => {
   const logger = c.get('logger' as never) as Logger;
 
   try {
-    const body = await c.req.json<ConversationRequest>();
-
-    // Validate required fields
-    if (!body.customerId) {
-      return c.json({ error: 'customerId is required' }, 400);
-    }
-
-    if (!body.message) {
-      return c.json({ error: 'message is required' }, 400);
+    const parsed = ConversationBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0];
+      const field = issue.path.join('.');
+      return c.json({ error: field ? `${field}: ${issue.message}` : 'Expected a JSON object' }, 400);
     }
 
     // Process conversation
     const router = new ConversationRouter(c.env, logger);
-    const response = await router.process(body);
+    const response = await router.process(parsed.data);
 
     return c.json(response);
   } catch (error) {
@@ -102,28 +107,24 @@ app.get('/api/session/:sessionId', async (c) => {
 // Get current pricing (read-only)
 app.get('/api/pricing', async (c) => {
   try {
-    const cached = await c.env.PRICING_CACHE.get('pricing:config:current', 'json');
+    const config =
+      (await c.env.PRICING_CACHE.get<PricingConfig>('pricing:config:current', 'json')) ??
+      DEFAULT_PRICING_CONFIG;
 
-    if (cached) {
-      return c.json(cached);
-    }
-
-    // Return default pricing if no config set
+    // The rest of the configuration, such as costs and discount codes, is private.
     return c.json({
-      products: {
-        print_small: { name: '5x7 Print', price: 15 },
-        print_medium: { name: '8x10 Print', price: 25 },
-        print_large: { name: '11x14 Print', price: 45 },
-        print_xlarge: { name: '16x20 Print', price: 75 },
-        canvas: { name: 'Canvas Print', price: 120 },
-        poster: { name: '18x24 Poster', price: 35 },
-      },
-      tiers: {
-        standard: { discount: 0, freeShippingAt: 100 },
-        silver: { discount: 5, freeShippingAt: 75 },
-        gold: { discount: 10, freeShippingAt: 50 },
-        platinum: { discount: 15, freeShippingAt: 0 },
-      },
+      products: Object.fromEntries(
+        Object.entries(config.basePrices).map(([id, product]) => [
+          id,
+          { name: product.displayName, price: product.basePrice },
+        ])
+      ),
+      tiers: Object.fromEntries(
+        Object.entries(config.tierBenefits).map(([tier, benefit]) => [
+          tier,
+          { discount: benefit.discountPercent, freeShippingAt: benefit.freeShippingThreshold },
+        ])
+      ),
     });
   } catch (error) {
     return c.json({ error: 'Failed to fetch pricing' }, 500);

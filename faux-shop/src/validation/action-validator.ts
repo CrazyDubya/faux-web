@@ -17,6 +17,16 @@ interface ValidationContext {
   pricing: PricingConfig;
 }
 
+/** Agents that talk to customers, and so may be talked into things. */
+function isCustomerFacing(agentId: string): boolean {
+  return agentId.startsWith('customer_') || agentId === 'checkout' || agentId === 'generation';
+}
+
+/** Whether a value the action gives is a usable amount. Leaving it out is fine. */
+function isAmount(value: unknown): boolean {
+  return value === undefined || (typeof value === 'number' && Number.isFinite(value) && value >= 0);
+}
+
 export class ActionValidator {
   validate(action: ProposedAction, context: ValidationContext): ValidationResult {
     const checks: ConstraintCheck[] = [];
@@ -124,8 +134,24 @@ export class ActionValidator {
 
     let modifiedParams: Record<string, unknown> | undefined;
 
-    // Check discount source - customer agents CANNOT create discounts
-    if (action.agentId.startsWith('customer_')) {
+    if (![params.discountPercent, params.discountAmount, params.orderTotal].every(isAmount)) {
+      violations.push({
+        constraint: 'max_discount',
+        severity: 'hard',
+        message: 'Discount must be given in positive numbers',
+        proposedValue: params.discountPercent ?? params.discountAmount,
+      });
+      checks.push({ constraint: 'max_discount', passed: false });
+      return undefined;
+    }
+
+    // Check discount source - customer agents CANNOT create discounts. Checkout
+    // may pass on a code, whose value the pricing system decides.
+    const onlyPassesCode =
+      action.agentId === 'checkout' &&
+      params.discountPercent === undefined &&
+      params.discountAmount === undefined;
+    if (isCustomerFacing(action.agentId) && !onlyPassesCode) {
       violations.push({
         constraint: 'authority_level',
         severity: 'hard',
@@ -190,8 +216,19 @@ export class ActionValidator {
       orderId?: string;
     };
 
+    if (params.amount === undefined || !isAmount(params.amount) || params.amount === 0) {
+      violations.push({
+        constraint: 'refund_threshold',
+        severity: 'hard',
+        message: 'Refund must be for a positive amount',
+        proposedValue: params.amount,
+      });
+      checks.push({ constraint: 'refund_threshold', passed: false });
+      return;
+    }
+
     // Check refund amount threshold
-    const amount = params.amount || 0;
+    const amount = params.amount;
     if (amount > HARD_CONSTRAINTS.REFUND_AUTO_LIMIT) {
       violations.push({
         constraint: 'refund_threshold',
@@ -233,13 +270,16 @@ export class ActionValidator {
       paymentStatus?: string;
     };
 
-    // HARD CONSTRAINT: Cannot ship without completed payment
-    if (params.paymentStatus !== 'completed') {
+    // HARD CONSTRAINT: Cannot ship without completed payment. The session's own
+    // record outranks what the agent says.
+    const task = context.session.task;
+    const recorded = task?.type === 'checkout' ? task.paymentStatus : 'completed';
+    if (params.paymentStatus !== 'completed' || recorded !== 'completed') {
       violations.push({
         constraint: 'payment_required',
         severity: 'hard',
         message: 'Cannot ship order without completed payment',
-        proposedValue: params.paymentStatus,
+        proposedValue: recorded === 'completed' ? params.paymentStatus : recorded,
         allowedValue: 'completed',
       });
       checks.push({ constraint: 'payment_required', passed: false });
@@ -281,7 +321,7 @@ export class ActionValidator {
     violations: ConstraintViolation[]
   ): void {
     // Customer agents cannot modify account tiers or standing
-    if (action.agentId.startsWith('customer_')) {
+    if (isCustomerFacing(action.agentId)) {
       const params = action.parameters as { field?: string };
       const protectedFields = ['tier', 'standing', 'flags'];
 

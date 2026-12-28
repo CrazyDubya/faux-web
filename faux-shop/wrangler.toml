@@ -16,4 +16,5 @@ binding = "IMAGES"
 bucket_name = "nano-banana-images"
 
 [vars]
-ENVIRONMENT = "development"
+# Set to "development" by `npm run dev`, which shows error details to callers
+ENVIRONMENT = "production"

@@ -2,7 +2,7 @@
 import type { Session, ConversationTurn, Task, ArchivedTask } from '../types/session';
 import type { Customer } from '../types/customer';
 import type { PricingConfig } from '../types/pricing';
-import type { SanitizationResult } from '../sanitization/types';
+import type { SanitizationFlags, SanitizationResult } from '../sanitization/types';
 
 export interface AssembledContext {
   // Core identifiers
@@ -174,7 +174,7 @@ function summarizeArchivedTask(archived: ArchivedTask): ArchivedTaskSummary {
   };
 }
 
-function calculateRiskFromFlags(flags: { [key: string]: boolean }): number {
+function calculateRiskFromFlags(flags: SanitizationFlags): number {
   let score = 0;
   if (flags.injectionAttemptDetected) score += 0.4;
   if (flags.authorityClaimDetected) score += 0.2;

@@ -105,12 +105,21 @@ export class SessionManager {
     try {
       await this.db
         .prepare(`
-          INSERT OR REPLACE INTO sessions (
+          INSERT INTO sessions (
             id, customer_id, created_at, last_activity, status,
             turn_count, manipulation_flags, empty_turns, task_changes,
             total_session_turns, task_state, conversation_window,
             archived_tasks, pending_notification
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          -- Not REPLACE, which deletes the row that orders refer to
+          ON CONFLICT (id) DO UPDATE SET
+            last_activity = excluded.last_activity, status = excluded.status,
+            turn_count = excluded.turn_count, manipulation_flags = excluded.manipulation_flags,
+            empty_turns = excluded.empty_turns, task_changes = excluded.task_changes,
+            total_session_turns = excluded.total_session_turns, task_state = excluded.task_state,
+            conversation_window = excluded.conversation_window,
+            archived_tasks = excluded.archived_tasks,
+            pending_notification = excluded.pending_notification
         `)
         .bind(
           session.id,
