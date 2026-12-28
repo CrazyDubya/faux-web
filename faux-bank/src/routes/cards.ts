@@ -11,10 +11,11 @@ import {
   SetCardPinRequest,
   UpdateCardControlsRequest,
 } from '../types';
+import { accountScope } from '../services/account-scope';
 import { createCardService } from '../services/cards';
 import { requireCapability } from '../middleware/auth';
 import { Errors, errorResponse, handleError } from '../utils/errors';
-import { assertAccountAccess, canAccessAccount, Env } from './helpers';
+import { assertAccountAccess, Env } from './helpers';
 
 const cards = new Hono<{ Bindings: Env }>();
 cards.onError((error, c) => errorResponse(c, handleError(error)));
@@ -52,8 +53,11 @@ cards.get(
   requireCapability('CARD_READ'),
   zValidator('query', ListCardsQuery),
   async (c) => {
-    const found = await createCardService(c.env.DB).listCards(c.req.valid('query'));
-    return c.json({ cards: found.filter((card) => canAccessAccount(c, card.account_id)) });
+    const found = await createCardService(c.env.DB).listCards({
+      ...c.req.valid('query'),
+      scope: accountScope(c.get('agent')),
+    });
+    return c.json({ cards: found });
   }
 );
 

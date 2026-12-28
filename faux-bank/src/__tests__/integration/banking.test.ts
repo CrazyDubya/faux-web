@@ -555,8 +555,8 @@ describe('access control', () => {
 
 describe('daily amount limit', () => {
   it('is shared across every way of moving money, counting only what succeeds', async () => {
-    const account = await bank.account(await bank.customer(), 'SV', 100_000);
-    await bank.db.prepare(`UPDATE agents SET daily_amount_limit = 1000`).run();
+    const account = await bank.account(await bank.customer(), 'SV', 100_000); // counted too
+    await bank.db.prepare(`UPDATE agents SET daily_amount_limit = 101000`).run();
     const cash = (value: number, status: number) =>
       bank.call('POST', '/transactions/cash', { account_id: account, type: 'DEPOSIT', amount: usd(value) }, status);
     const ach = (routing_number: string, status: number) =>

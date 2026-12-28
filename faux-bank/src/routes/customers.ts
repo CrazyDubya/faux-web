@@ -64,7 +64,7 @@ customers.patch(
   zValidator('json', UpdateCustomerRequest),
   async (c) => {
     const service = createCustomerService(c.env.DB);
-    return c.json(await service.updateCustomer(c.req.param('customerId'), c.req.valid('json')));
+    return c.json(await service.updateCustomer(c.req.param('customerId'), c.req.valid('json'), c.get('agentId')));
   }
 );
 
@@ -116,7 +116,7 @@ customers.post(
   async (c) => {
     const service = createCustomerService(c.env.DB);
     return c.json(
-      await service.addBeneficialOwner(c.req.param('customerId'), c.req.valid('json')),
+      await service.addBeneficialOwner(c.req.param('customerId'), c.req.valid('json'), c.get('agentId')),
       201
     );
   }

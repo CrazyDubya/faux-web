@@ -1,4 +1,5 @@
 import { Context } from 'hono';
+import { HTTPException } from 'hono/http-exception';
 import { FauxBankError, ERROR_CODES } from '../types';
 
 /**
@@ -71,6 +72,20 @@ export const Errors = {
       `Agent lacks ${capability} capability`,
       403,
       { required_capability: capability }
+    ),
+
+  agentNotFound: (agentId: string) =>
+    new FauxBankAPIError(ERROR_CODES.AGENT_NOT_FOUND, `Agent ${agentId} not found`, 404, {
+      agent_id: agentId,
+    }),
+
+  /** For the accounts and customer records through which the bank itself trades. */
+  bankRecord: (id: string) =>
+    new FauxBankAPIError(
+      ERROR_CODES.INSUFFICIENT_PERMISSIONS,
+      `${id} belongs to the bank and cannot be used this way`,
+      403,
+      { id }
     ),
 
   accountNotFound: (accountId: string) =>
@@ -423,9 +438,15 @@ export function handleError(error: unknown): FauxBankAPIError {
     return error;
   }
 
+  // Raised by the framework for requests it cannot read, such as malformed JSON
+  if (error instanceof HTTPException && error.status < 500) {
+    return Errors.validationError({ request: [error.message] });
+  }
+
   if (error instanceof Error) {
     console.error('Unexpected error:', error);
-    return Errors.internalError(error.message);
+    // The message may quote SQL or data, so it goes to the log and not the caller.
+    return Errors.internalError();
   }
 
   console.error('Unknown error:', error);

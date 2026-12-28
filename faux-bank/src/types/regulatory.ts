@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { AccountId, Amount } from './core';
+import { AccountId, Amount, BusinessDateString } from './core';
 
 // =============================================================================
 // REGULATORY REPORTING
@@ -215,8 +215,8 @@ export const CreateSarRequest = z.object({
   amount: Amount,
   transaction_ids: z.array(z.string()).max(200).default([]),
   account_ids: z.array(AccountId).max(50).default([]),
-  activity_start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  activity_end_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  activity_start_date: BusinessDateString,
+  activity_end_date: BusinessDateString,
   narrative: z.string().min(1).max(4000),
 });
 export type CreateSarRequest = z.infer<typeof CreateSarRequest>;

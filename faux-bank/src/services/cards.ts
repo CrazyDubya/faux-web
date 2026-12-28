@@ -1,4 +1,4 @@
-import { D1Database } from '@cloudflare/workers-types';
+import { D1Database, D1PreparedStatement } from '@cloudflare/workers-types';
 import {
   Card,
   CardStatus,
@@ -28,7 +28,9 @@ import { Errors } from '../utils/errors';
 import { isValidAccountId } from '../utils/account-id';
 import { addMonths, toBusinessDate } from '../utils/dates';
 import { getNow } from '../utils/clock';
+import { accountScope, AccountScope } from './account-scope';
 import { createCustomerService } from './customers';
+import { PostingCondition } from './ledger';
 
 /**
  * Card Service
@@ -45,6 +47,7 @@ export interface IssuedCard {
 }
 
 export interface ListCardsOptions {
+  scope?: AccountScope;
   account_id?: string;
   customer_id?: string;
   status?: CardStatus;
@@ -83,10 +86,14 @@ export interface CardService {
   ): Promise<Card>;
   /** Evaluate card status, expiry and spend controls for an authorization. */
   checkControls(cardId: string, context: CardAuthorizationContext): Promise<CardControlCheck>;
-  /** Record authorized spend against the card's rolling limits. */
-  recordSpend(cardId: string, amount: number): Promise<void>;
-  /** Give back limit used by an authorization that was voided or expired. */
-  releaseSpend(cardId: string, amount: number, authorizedAt: string): Promise<void>;
+  /**
+   * Count spend against the card's rolling limits: the condition under which it
+   * fits, and the statement recording it, for the batch that places the hold.
+   */
+  spend(cardId: string, amount: number, at: string): {
+    fits: PostingCondition;
+    record: D1PreparedStatement;
+  };
   getSpendSnapshot(cardId: string): Promise<CardSpendSnapshot>;
   /** Mark every card past its expiration date as expired. */
   expireCards(asOf: Date): Promise<number>;
@@ -122,14 +129,7 @@ export function createCardService(db: D1Database): CardService {
       throw Errors.invalidAccountFormat(request.account_id);
     }
 
-    const account = await db
-      .prepare(`SELECT id, owner_id, status, type FROM accounts WHERE id = ?`)
-      .bind(request.account_id)
-      .first();
-
-    if (!account) throw Errors.accountNotFound(request.account_id);
-    if (account.status === 'CLOSED') throw Errors.accountClosed(request.account_id);
-    if (account.status === 'FROZEN') throw Errors.accountFrozen(request.account_id);
+    const account = await assertIssuable(request.account_id);
 
     if (!PRODUCT_ACCOUNT_TYPES[request.product].includes(account.type as string)) {
       throw Errors.validationError({
@@ -142,8 +142,6 @@ export function createCardService(db: D1Database): CardService {
     if (request.product === 'CREDIT' && !request.credit_limit && !options.replacesCardId) {
       throw Errors.validationError({ credit_limit: ['CREDIT cards require a credit limit'] });
     }
-
-    await createCustomerService(db).assertCanTransact(account.owner_id as string);
 
     const bin = FAUX_CARD_BINS[request.network];
     const pan = generatePan(bin);
@@ -235,6 +233,20 @@ export function createCardService(db: D1Database): CardService {
     };
   }
 
+  /** Throw if a card could not be issued on the account right now. */
+  async function assertIssuable(accountId: string) {
+    const account = await db
+      .prepare(`SELECT id, owner_id, status, type FROM accounts WHERE id = ?`)
+      .bind(accountId)
+      .first();
+
+    if (!account) throw Errors.accountNotFound(accountId);
+    if (account.status === 'CLOSED') throw Errors.accountClosed(accountId);
+    if (account.status === 'FROZEN') throw Errors.accountFrozen(accountId);
+    await createCustomerService(db).assertCanTransact(account.owner_id as string);
+    return account;
+  }
+
   return {
     async issueCard(request: IssueCardRequest, agentId?: string) {
       return issue(request, {}, agentId);
@@ -250,8 +262,9 @@ export function createCardService(db: D1Database): CardService {
     },
 
     async listCards(options: ListCardsOptions = {}) {
-      let query = `SELECT * FROM cards WHERE 1 = 1`;
-      const params: unknown[] = [];
+      const scope = options.scope ?? accountScope(null);
+      let query = `SELECT * FROM cards WHERE ${scope.on('account_id')}`;
+      const params: unknown[] = [...scope.params()];
 
       if (options.account_id) {
         query += ` AND account_id = ?`;
@@ -325,6 +338,10 @@ export function createCardService(db: D1Database): CardService {
       if (card.status === 'CLOSED') {
         throw Errors.validationError({ status: ['Card is already closed'] });
       }
+      // Lifting the block later would otherwise bring the card back to life.
+      if (card.status === 'EXPIRED' && !request.permanent) {
+        throw Errors.validationError({ status: ['Card has expired'] });
+      }
 
       const now = (await getNow(db)).toISOString();
       const status: CardStatus = request.permanent ? 'CLOSED' : 'SUSPENDED';
@@ -374,14 +391,18 @@ export function createCardService(db: D1Database): CardService {
         throw Errors.validationError({ status: ['Card is already closed'] });
       }
 
-      const now = (await getNow(db)).toISOString();
+      // Make sure of the replacement before giving up the original.
+      await assertIssuable(card.account_id);
 
-      await db
+      const now = (await getNow(db)).toISOString();
+      const closed = await db
         .prepare(
-          `UPDATE cards SET status = 'CLOSED', block_reason = ?, closed_at = ?, updated_at = ? WHERE id = ?`
+          `UPDATE cards SET status = 'CLOSED', block_reason = ?, closed_at = ?, updated_at = ?
+           WHERE id = ? AND status != 'CLOSED'`
         )
         .bind(request.reason, now, now, cardId)
         .run();
+      if (closed.meta.changes === 0) throw Errors.conflict();
 
       await logCardEvent(db, cardId, 'REPLACED', request.reason, agentId);
 
@@ -534,29 +555,30 @@ export function createCardService(db: D1Database): CardService {
       return { approved: true };
     },
 
-    async recordSpend(cardId: string, amount: number) {
-      const businessDate = toBusinessDate((await getNow(db)).toISOString());
-
-      await db
-        .prepare(
-          `INSERT INTO card_spend (card_id, business_date, amount_authorized, transaction_count)
-           VALUES (?, ?, ?, 1)
-           ON CONFLICT (card_id, business_date) DO UPDATE SET
-             amount_authorized = amount_authorized + excluded.amount_authorized,
-             transaction_count = transaction_count + 1`
-        )
-        .bind(cardId, businessDate, amount)
-        .run();
-    },
-
-    async releaseSpend(cardId: string, amount: number, authorizedAt: string) {
-      await db
-        .prepare(
-          `UPDATE card_spend SET amount_authorized = MAX(0, amount_authorized - ?)
-           WHERE card_id = ? AND business_date = ?`
-        )
-        .bind(amount, cardId, toBusinessDate(authorizedAt))
-        .run();
+    spend(cardId: string, amount: number, at: string) {
+      const businessDate = toBusinessDate(at);
+      const spent = `SELECT COALESCE(SUM(amount_authorized), 0) FROM card_spend WHERE card_id = ? AND business_date`;
+      return {
+        fits: {
+          sql: `EXISTS (SELECT 1 FROM cards WHERE id = ? AND status = 'ACTIVE'
+                  AND (${spent} = ?) + ? <= daily_limit
+                  AND (${spent} LIKE ?) + ? <= monthly_limit)`,
+          params: [
+            cardId,
+            ...[cardId, businessDate, amount],
+            ...[cardId, `${businessDate.slice(0, 7)}%`, amount],
+          ],
+        },
+        record: db
+          .prepare(
+            `INSERT INTO card_spend (card_id, business_date, amount_authorized, transaction_count)
+             VALUES (?, ?, ?, 1)
+             ON CONFLICT (card_id, business_date) DO UPDATE SET
+               amount_authorized = amount_authorized + excluded.amount_authorized,
+               transaction_count = transaction_count + 1`
+          )
+          .bind(cardId, businessDate, amount),
+      };
     },
 
     async getSpendSnapshot(cardId: string) {

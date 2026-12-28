@@ -269,12 +269,12 @@ describe('handleError', () => {
     expect(handled).toBe(originalError);
   });
 
-  it('should convert standard Error to FauxBankAPIError', () => {
+  it('should convert standard Error to FauxBankAPIError without its message', () => {
     const originalError = new Error('Something went wrong');
     const handled = handleError(originalError);
     expect(handled).toBeInstanceOf(FauxBankAPIError);
     expect(handled.code).toBe(ERROR_CODES.INTERNAL_ERROR);
-    expect(handled.message).toBe('Something went wrong');
+    expect(handled.message).not.toContain('Something went wrong');
     expect(handled.statusCode).toBe(500);
   });
 

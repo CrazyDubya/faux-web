@@ -19,6 +19,7 @@ import { regulatory } from './routes/regulatory';
 import { operations } from './routes/operations';
 import { runScheduledCycle } from './services/scheduler';
 import { authMiddleware } from './middleware/auth';
+import { isDevelopment } from './utils/environment';
 import { AccountLedger } from './durable-objects/account-ledger';
 import { handleError, errorResponse, generateTraceId } from './utils/errors';
 
@@ -40,14 +41,10 @@ const app = new Hono<{ Bindings: Env }>();
 // Global middleware
 app.use('*', cors({
   origin: (origin, c) => {
-    // In production, restrict to known origins
+    if (isDevelopment(c.env)) return origin || '*';
+    // Anywhere else, restrict to known origins
     const allowedOrigins = ['https://fauxbank.test', 'https://api.fauxbank.test'];
-    const env = c.env?.ENVIRONMENT || 'development';
-    if (env === 'production') {
-      return allowedOrigins.includes(origin) ? origin : allowedOrigins[0];
-    }
-    // In development, allow all origins
-    return origin || '*';
+    return allowedOrigins.includes(origin) ? origin : allowedOrigins[0];
   },
   credentials: true,
 }));
@@ -112,13 +109,11 @@ protectedRoutes.route('/fx', fx);
 protectedRoutes.route('/regulatory', regulatory);
 protectedRoutes.route('/operations', operations);
 
-// Testing routes - SECURITY: Protected in production
+// Testing routes - SECURITY: Open only in development
 const testingRouter = new Hono<{ Bindings: Env }>();
 testingRouter.use('*', async (c, next) => {
-  const environment = c.env.ENVIRONMENT || 'development';
-
-  // In production, require authentication
-  if (environment === 'production') {
+  // Outside development, require authentication
+  if (!isDevelopment(c.env)) {
     const testingSecret = c.req.header('X-Testing-Secret');
     const authHeader = c.req.header('Authorization');
 
@@ -141,13 +136,13 @@ testingRouter.use('*', async (c, next) => {
       if (!agent || agent.type !== 'ADMIN') {
         return c.json({
           code: 'FB-1003',
-          message: 'Only ADMIN agents can access testing endpoints in production',
+          message: 'Only ADMIN agents can access testing endpoints outside development',
         }, 403);
       }
     } else {
       return c.json({
         code: 'FB-1003',
-        message: 'Testing endpoints require authentication in production',
+        message: 'Testing endpoints require authentication outside development',
       }, 403);
     }
   }

@@ -6,6 +6,7 @@ import {
 } from '../types';
 import { createAgentService } from '../services/agents';
 import { authMiddleware } from '../middleware/auth';
+import { isDevelopment } from '../utils/environment';
 import { Errors, errorResponse, handleError } from '../utils/errors';
 
 type Env = {
@@ -19,7 +20,7 @@ const agents = new Hono<{ Bindings: Env }>();
 
 /**
  * POST /agents/register - Register new agent
- * SECURITY: Requires ADMIN auth OR bootstrap token in production
+ * SECURITY: Requires ADMIN auth OR bootstrap token outside development
  * In development, allows unauthenticated registration for convenience
  */
 agents.post(
@@ -27,11 +28,10 @@ agents.post(
   zValidator('json', AgentRegistrationRequest),
   async (c) => {
     try {
-      const environment = c.env.ENVIRONMENT || 'development';
       const request = c.req.valid('json');
 
       // SECURITY: Validate authorization for agent creation
-      if (environment === 'production') {
+      if (!isDevelopment(c.env)) {
         const authHeader = c.req.header('Authorization');
         const bootstrapToken = c.req.header('X-Bootstrap-Token');
 
@@ -58,7 +58,7 @@ agents.post(
 
         if (!authorized) {
           return errorResponse(c, Errors.insufficientPermissions(
-            'Agent registration requires ADMIN authorization or bootstrap token in production'
+            'Agent registration requires ADMIN authorization or bootstrap token outside development'
           ));
         }
 
@@ -138,7 +138,7 @@ agents.get(
       const agent = await agentService.getAgent(agentId);
 
       if (!agent) {
-        return errorResponse(c, Errors.accountNotFound(agentId));
+        return errorResponse(c, Errors.agentNotFound(agentId));
       }
 
       // Don't expose token hash

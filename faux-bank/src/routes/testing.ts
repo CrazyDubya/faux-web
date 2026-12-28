@@ -174,6 +174,9 @@ testing.post(
         ? Math.floor((new Date(request.advance_to).getTime() - previous.getTime()) / 1000)
         : parseDuration(request.advance_by!);
       const newTime = new Date(previous.getTime() + additionalOffset * 1000);
+      if (!(newTime.getTime() < Date.UTC(9999, 0, 1))) {
+        throw Errors.validationError({ advance_by: ['That is too far in the future'] });
+      }
 
       if (request.run_jobs) {
         if (additionalOffset < 0) {
@@ -394,7 +397,7 @@ testing.post(
  * Supports: P1D, P7D, P30D, PT1H, PT30M, etc.
  */
 function parseDuration(duration: string): number {
-  const regex = /P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?/;
+  const regex = /^P(?=.)(?:(\d+)D)?(?:T(?=.)(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/;
   const match = duration.match(regex);
 
   if (!match) {

@@ -10,6 +10,7 @@ import {
 import { generateAgentToken, hashToken } from '../utils/ids';
 import { Errors } from '../utils/errors';
 import { matchAnyAccountPattern } from '../utils/account-id';
+import { isSystemAccount } from './system-accounts';
 
 /**
  * Agent Service
@@ -148,7 +149,7 @@ export function createAgentService(db: D1Database): AgentService {
     async configureScope(agentId: string, request: AgentScopeRequest): Promise<void> {
       const agent = await this.getAgent(agentId);
       if (!agent) {
-        throw Errors.accountNotFound(agentId);
+        throw Errors.agentNotFound(agentId);
       }
 
       const updates: string[] = [];
@@ -205,17 +206,23 @@ export function createAgentService(db: D1Database): AgentService {
     },
 
     async suspendAgent(agentId: string): Promise<void> {
-      await db
-        .prepare(`UPDATE agents SET status = 'SUSPENDED' WHERE id = ? AND status = 'ACTIVE'`)
+      const agent = await this.getAgent(agentId);
+      if (!agent) throw Errors.agentNotFound(agentId);
+      const result = await db
+        .prepare(`UPDATE agents SET status = 'SUSPENDED' WHERE id = ? AND status != 'REVOKED'`)
         .bind(agentId)
         .run();
+      if (result.meta.changes === 0) {
+        throw Errors.validationError({ agent_id: ['Agent has been revoked'] });
+      }
     },
 
     async revokeAgent(agentId: string): Promise<void> {
-      await db
+      const result = await db
         .prepare(`UPDATE agents SET status = 'REVOKED' WHERE id = ?`)
         .bind(agentId)
         .run();
+      if (result.meta.changes === 0) throw Errors.agentNotFound(agentId);
     },
 
     checkCapability(agent: Agent, capability: AgentCapability): boolean {
@@ -229,7 +236,9 @@ export function createAgentService(db: D1Database): AgentService {
         return true;
       }
 
-      return matchAnyAccountPattern(accountId, agent.account_patterns);
+      // Some of the bank's accounts look like customer ones, so CH-* must not
+      // reach them.
+      return !isSystemAccount(accountId) && matchAnyAccountPattern(accountId, agent.account_patterns);
     },
 
     checkTransactionLimit(agent: Agent, amount: number): boolean {

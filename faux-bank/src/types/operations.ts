@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { AccountId, Amount, CurrencyCode } from './core';
+import { AccountId, Amount, BusinessDateString, CurrencyCode } from './core';
 
 // =============================================================================
 // SCHEDULED OPERATIONS
@@ -128,7 +128,7 @@ export const MERCHANT_PER_TRANSACTION_FEE = 30; // F$0.30
 export const RunJobRequest = z.object({
   job_name: ScheduledJobName,
   /** Business date to run for; defaults to the last day that has ended. */
-  business_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  business_date: BusinessDateString.optional(),
   /** Re-run even if the job already completed for this date. */
   force: z.boolean().default(false),
 });
@@ -136,7 +136,7 @@ export type RunJobRequest = z.infer<typeof RunJobRequest>;
 
 export const GenerateStatementRequest = z.object({
   account_id: AccountId,
-  period_start: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  period_end: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  period_start: BusinessDateString,
+  period_end: BusinessDateString,
 });
 export type GenerateStatementRequest = z.infer<typeof GenerateStatementRequest>;

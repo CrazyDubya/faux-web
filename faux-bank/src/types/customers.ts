@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { BusinessDateString } from './core';
 
 // =============================================================================
 // CUSTOMER IDENTITY
@@ -178,12 +179,12 @@ export const CreateCustomerRequest = z
     legal_first_name: z.string().min(1).max(64).optional(),
     legal_middle_name: z.string().max(64).optional(),
     legal_last_name: z.string().min(1).max(64).optional(),
-    date_of_birth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD').optional(),
+    date_of_birth: BusinessDateString.optional(),
     citizenship: z.string().length(2).optional(),
     occupation: z.string().max(128).optional(),
 
     entity_type: EntityType.optional(),
-    formation_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    formation_date: BusinessDateString.optional(),
     formation_region: z.string().max(64).optional(),
     industry_code: z.string().max(8).optional(),
 
@@ -219,7 +220,7 @@ export const AddBeneficialOwnerRequest = z.object({
   kind: BeneficialOwnerKind,
   legal_first_name: z.string().min(1).max(64),
   legal_last_name: z.string().min(1).max(64),
-  date_of_birth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD'),
+  date_of_birth: BusinessDateString,
   ownership_bps: z.number().int().min(0).max(10000).default(0),
   title: z.string().max(64).optional(),
   tax_id: z.string().min(4).max(32).optional(),

@@ -4,7 +4,7 @@
   "description": "Autonomous Banking Simulation Platform for testing agentic e-commerce systems",
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
+    "dev": "wrangler dev --var ENVIRONMENT:development",
     "deploy": "wrangler deploy",
     "db:migrate": "wrangler d1 migrations apply fauxbank-db --local",
     "db:migrate:prod": "wrangler d1 migrations apply fauxbank-db",

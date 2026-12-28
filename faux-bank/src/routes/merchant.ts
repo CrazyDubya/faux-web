@@ -14,11 +14,13 @@ import { createMerchantService } from '../services/merchant';
 import { requireCapability } from '../middleware/auth';
 import { checkTransactionRateLimit } from '../middleware/rate-limit';
 import { Errors, errorResponse, handleError } from '../utils/errors';
-import { assertAccountAccess } from './helpers';
+import { isDevelopment } from '../utils/environment';
+import { assertAccountAccess, assertTransactionType } from './helpers';
 
 type Env = {
   DB: D1Database;
   SESSIONS: KVNamespace;
+  ENVIRONMENT?: string;
 };
 
 const merchant = new Hono<{ Bindings: Env }>();
@@ -76,6 +78,7 @@ merchant.post(
       const agentId = c.get('agentId');
 
       assertAccountAccess(c, request.merchant_account);
+      assertTransactionType(c, 'AUTHORIZATION');
 
       // Check transaction rate limit
       const withinRateLimit = await checkTransactionRateLimit(c, request.amount.value);
@@ -83,7 +86,7 @@ merchant.post(
         return errorResponse(c, Errors.velocityExceeded('transactions_per_minute'));
       }
 
-      const merchantService = createMerchantService(c.env.DB);
+      const merchantService = createMerchantService(c.env.DB, { testCards: isDevelopment(c.env) });
       const result = await merchantService.authorize(request, agentId);
 
       // Return appropriate status code based on authorization result
@@ -116,6 +119,7 @@ merchant.post(
 
       const merchantService = createMerchantService(c.env.DB);
       await assertAuthorizationAccess(c, request.authorization_id);
+      assertTransactionType(c, 'CAPTURE');
       const result = await merchantService.capture(request, agentId);
 
       return c.json({
@@ -143,6 +147,7 @@ merchant.post(
 
       const merchantService = createMerchantService(c.env.DB);
       await assertPayeeAccess(c, request.original_transaction_id);
+      assertTransactionType(c, 'REFUND');
       const transaction = await merchantService.refund(request, agentId);
 
       return c.json({
@@ -206,6 +211,7 @@ merchant.post(
 
       const merchantService = createMerchantService(c.env.DB);
       await assertPayeeAccess(c, request.transaction_id);
+      assertTransactionType(c, 'CHARGEBACK');
       const result = await merchantService.simulateChargeback(
         request.transaction_id,
         request.reason_code,

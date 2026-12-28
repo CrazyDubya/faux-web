@@ -56,7 +56,7 @@ describe('refunds', () => {
   it('holds the limit when refunds arrive together', async () => {
     const { account, sell } = await shop();
     const sale = await sell(10_000);
-    const service = createMerchantService(bank.db);
+    const service = createMerchantService(bank.db, { testCards: true });
     const request = { original_transaction_id: sale, amount: usd(6_000) };
     expect(await settled([service.refund(request), service.refund(request)])).toBe(1);
     expect((await bank.balance(account)).ledger).toBe(96_000);
@@ -88,7 +88,7 @@ describe('simultaneous requests', () => {
 
   it('cannot hold, capture or release the same money twice', async () => {
     const { account, merchant, authorize } = await shop();
-    const service = createMerchantService(bank.db);
+    const service = createMerchantService(bank.db, { testCards: true });
     // F$1,000 plus a F$500 overdraft covers one of these, not both
     const hold = () => service.authorize({ merchant_account: merchant, card_token: `CARD-${account}`, amount: usd(90_000), capture_mode: 'MANUAL' });
     const holds = await Promise.all([hold(), hold()]);

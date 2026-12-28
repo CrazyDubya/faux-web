@@ -181,7 +181,8 @@ export function matchAccountPattern(accountId: string, pattern: string): boolean
   // Escape regex special characters except *
   const regexPattern = pattern
     .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*/g, '.*');
+    // Runs of * mean the same as one, and would make matching very slow.
+    .replace(/\*+/g, '.*');
 
   const regex = new RegExp(`^${regexPattern}$`);
   return regex.test(accountId);

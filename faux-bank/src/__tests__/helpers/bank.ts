@@ -13,6 +13,12 @@ const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
 
 const MIGRATIONS = join(__dirname, '../../../migrations');
 
+/**
+ * D1 is across a network, so simultaneous requests interleave at every query.
+ * Without a pause here they would run one after another and hide races.
+ */
+const roundTrip = () => new Promise((resolve) => setImmediate(resolve));
+
 export function createTestDb() {
   const sqlite = new DatabaseSync(':memory:');
   for (const file of readdirSync(MIGRATIONS).sort()) {
@@ -30,9 +36,18 @@ export function createTestDb() {
         if (args.includes(undefined)) throw new Error('D1_TYPE_ERROR: undefined not supported');
         return prepare(sql, args);
       },
-      first: async () => sqlite.prepare(sql).get(...(params as string[])) ?? null,
-      all: async () => ({ success: true, results: sqlite.prepare(sql).all(...(params as string[])) }),
-      run: async () => execute(),
+      first: async () => {
+        await roundTrip();
+        return sqlite.prepare(sql).get(...(params as string[])) ?? null;
+      },
+      all: async () => {
+        await roundTrip();
+        return { success: true, results: sqlite.prepare(sql).all(...(params as string[])) };
+      },
+      run: async () => {
+        await roundTrip();
+        return execute();
+      },
       execute,
     };
   };
@@ -40,6 +55,7 @@ export function createTestDb() {
   const db = {
     prepare: (sql: string) => prepare(sql),
     batch: async (statements: ReturnType<typeof prepare>[]) => {
+      await roundTrip();
       sqlite.exec('BEGIN');
       try {
         const results = statements.map((statement) => statement.execute());

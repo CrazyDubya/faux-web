@@ -1,19 +1,24 @@
 import { Hono } from 'hono';
 import { zValidator } from '../middleware/validate';
 import { z } from 'zod';
-import { AccountId, GenerateStatementRequest, RunJobRequest, ScheduledJobName } from '../types';
+import {
+  AccountId,
+  BusinessDateString,
+  GenerateStatementRequest,
+  RunJobRequest,
+  ScheduledJobName,
+} from '../types';
 import { accountScope } from '../services/account-scope';
 import { createConsoleService, EDITABLE_FEES, EditableFee } from '../services/console';
 import { createSchedulerService } from '../services/scheduler';
 import { createStatementService } from '../services/statements';
 import { requireCapability } from '../middleware/auth';
 import { Errors, errorResponse, handleError } from '../utils/errors';
-import { assertAccountAccess, canAccessAccount, Env } from './helpers';
+import { assertAccountAccess, Env } from './helpers';
 
 const operations = new Hono<{ Bindings: Env }>();
 operations.onError((error, c) => errorResponse(c, handleError(error)));
 
-const BusinessDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const limit = z.coerce.number().int().min(1).max(200).default(50);
 
 /** GET /operations/summary - Overview figures for the simulated day */
@@ -69,7 +74,7 @@ operations.post(
 operations.post(
   '/end-of-day',
   requireCapability('JOB_RUN'),
-  zValidator('json', z.object({ business_date: BusinessDate })),
+  zValidator('json', z.object({ business_date: BusinessDateString })),
   async (c) =>
     c.json({
       runs: await createSchedulerService(c.env.DB).runEndOfDay(c.req.valid('json').business_date),
@@ -84,7 +89,7 @@ operations.get(
     'query',
     z.object({
       job_name: ScheduledJobName.optional(),
-      business_date: BusinessDate.optional(),
+      business_date: BusinessDateString.optional(),
       limit,
     })
   ),
@@ -100,15 +105,16 @@ operations.get(
     'query',
     z.object({
       merchant_account_id: AccountId.optional(),
-      settlement_date: BusinessDate.optional(),
+      settlement_date: BusinessDateString.optional(),
       limit,
     })
   ),
   async (c) => {
-    const found = await createSchedulerService(c.env.DB).listSettlements(c.req.valid('query'));
-    return c.json({
-      settlements: found.filter((s) => canAccessAccount(c, s.merchant_account_id)),
+    const settlements = await createSchedulerService(c.env.DB).listSettlements({
+      ...c.req.valid('query'),
+      scope: accountScope(c.get('agent')),
     });
+    return c.json({ settlements });
   }
 );
 

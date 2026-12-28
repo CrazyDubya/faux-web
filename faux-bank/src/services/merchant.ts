@@ -14,13 +14,14 @@ import { generateAuthorizationId, generateUUID } from '../utils/ids';
 import { Errors } from '../utils/errors';
 import { isValidAccountId } from '../utils/account-id';
 import { getNow } from '../utils/clock';
+import { toBusinessDate } from '../utils/dates';
 import {
   canCover,
   createLedgerService,
   guardedAmount,
   isGuardFailure,
-  PostingCondition,
 } from './ledger';
+import { returnable, RETURNABLE_TYPES, withinPayment } from './returns';
 import { accountScope, AccountScope } from './account-scope';
 import { applyCursor, encodeCursor } from '../utils/cursor';
 import { createCardService } from './cards';
@@ -96,7 +97,15 @@ export interface ListAuthorizationsOptions {
   scope?: AccountScope;
 }
 
-export function createMerchantService(db: D1Database): MerchantService {
+export interface MerchantServiceOptions {
+  /** Accept CARD-{account ID} as a card. It skips every card control. */
+  testCards?: boolean;
+}
+
+export function createMerchantService(
+  db: D1Database,
+  { testCards = false }: MerchantServiceOptions = {}
+): MerchantService {
   const ledger = createLedgerService(db);
   const cards = createCardService(db);
   const customers = createCustomerService(db);
@@ -109,21 +118,33 @@ export function createMerchantService(db: D1Database): MerchantService {
     const remaining = authorization.amount.value - authorization.amount_captured;
     const now = (await getNow(db)).toISOString();
 
-    // Both statements depend on the authorization being as it was read, so a
-    // hold can only be given back once.
-    const [, closed] = await db.batch([
+    // Every statement depends on the authorization being as it was read, so a
+    // hold and the card limit it used can only be given back once.
+    const unchanged = `EXISTS (SELECT 1 FROM authorizations
+             WHERE id = ? AND status = 'APPROVED' AND amount_captured = ?)`;
+    const card = await cards.getCardByToken(authorization.card_token);
+    const [, , closed] = await db.batch([
       db.prepare(
         `UPDATE accounts SET
-          balance_available = balance_available + ?1,
-          balance_held = balance_held - ?1,
-          updated_at = ?2
-         WHERE id = ?3 AND EXISTS (
-           SELECT 1 FROM authorizations
-           WHERE id = ?4 AND status = 'APPROVED' AND amount_captured = ?5)`
+          balance_available = balance_available + ?,
+          balance_held = balance_held - ?,
+          updated_at = ?
+         WHERE id = ? AND ${unchanged}`
       ).bind(
+        remaining,
         remaining,
         now,
         authorization.customer_account_id,
+        authorization.id,
+        authorization.amount_captured
+      ),
+      db.prepare(
+        `UPDATE card_spend SET amount_authorized = MAX(0, amount_authorized - ?)
+         WHERE card_id = ? AND business_date = ? AND ${unchanged}`
+      ).bind(
+        remaining,
+        card?.id ?? null,
+        toBusinessDate(authorization.created_at),
         authorization.id,
         authorization.amount_captured
       ),
@@ -133,34 +154,7 @@ export function createMerchantService(db: D1Database): MerchantService {
       ).bind(status, authorization.id, authorization.amount_captured),
     ]);
     if (closed.meta.changes === 0) throw Errors.conflict();
-
-    const card = await cards.getCardByToken(authorization.card_token);
-    if (card) await cards.releaseSpend(card.id, remaining, authorization.created_at);
     return remaining;
-  }
-
-  /**
-   * Condition: refunds and chargebacks of a payment, this one included, stay
-   * within what was paid.
-   */
-  function withinOriginal(original: Transaction, amount: number): PostingCondition {
-    return {
-      sql: `(SELECT COALESCE(SUM(amount), 0) FROM transactions
-             WHERE parent_transaction_id = ? AND type IN ('REFUND', 'CHARGEBACK')) + ? <= ?`,
-      params: [original.id, amount, original.amount.value],
-    };
-  }
-
-  /** How much of a payment has not been refunded or charged back yet. */
-  async function returnable(original: Transaction): Promise<number> {
-    const row = await db
-      .prepare(
-        `SELECT COALESCE(SUM(amount), 0) AS returned FROM transactions
-         WHERE parent_transaction_id = ? AND type IN ('REFUND', 'CHARGEBACK')`
-      )
-      .bind(original.id)
-      .first();
-    return original.amount.value - (row?.returned as number);
   }
 
   return {
@@ -184,13 +178,17 @@ export function createMerchantService(db: D1Database): MerchantService {
         });
       }
 
+      if (merchantAccount.status === 'FROZEN') throw Errors.accountFrozen(merchantAccount.id);
+      if (merchantAccount.status === 'CLOSED') throw Errors.accountClosed(merchantAccount.id);
+      if (request.amount.value <= 0) throw Errors.invalidAmount('Amount must be positive');
+
       // Captures credit the merchant directly, so there is no conversion step
       if (request.amount.currency !== merchantAccount.currency) {
         throw Errors.currencyMismatch(merchantAccount.currency, request.amount.currency);
       }
 
       // Look up customer account from card token
-      const resolved = await resolveCardToken(db, request.card_token);
+      const resolved = await resolveCardToken(db, request.card_token, testCards);
       const customerAccountId = resolved?.accountId;
       if (!resolved || !customerAccountId) {
         return {
@@ -267,14 +265,15 @@ export function createMerchantService(db: D1Database): MerchantService {
       }
 
       // An issued card adds its own status, expiry and spend controls
+      const context = {
+        amount: request.amount.value,
+        merchant_category_code: request.merchant_category_code,
+        international: request.international,
+        atm: request.channel === 'ATM',
+        online: request.channel === 'ONLINE',
+      };
       if (resolved.cardId) {
-        const control = await cards.checkControls(resolved.cardId, {
-          amount: request.amount.value,
-          merchant_category_code: request.merchant_category_code,
-          international: request.international,
-          atm: request.channel === 'ATM',
-          online: request.channel === 'ONLINE',
-        });
+        const control = await cards.checkControls(resolved.cardId, context);
         if (!control.approved) {
           return {
             authorization_id: generateAuthorizationId(),
@@ -303,8 +302,12 @@ export function createMerchantService(db: D1Database): MerchantService {
       const now = await getNow(db);
       const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000); // 7 days
 
+      const spend = resolved.cardId
+        ? cards.spend(resolved.cardId, request.amount.value, now.toISOString())
+        : null;
       const hold = guardedAmount(request.amount.value, [
         canCover(customerAccountId, request.amount.value),
+        ...(spend ? [spend.fits] : []),
       ]);
 
       // Place hold on customer account
@@ -340,23 +343,23 @@ export function createMerchantService(db: D1Database): MerchantService {
             updated_at = ?
            WHERE id = ?`
         ).bind(request.amount.value, request.amount.value, now.toISOString(), customerAccountId),
+        ...(spend ? [spend.record] : []),
       ]).catch((error) => {
-        // Another request took the money between the check above and here.
+        // Another request took the money, or the card's limit, between the check above and here.
         if (isGuardFailure(error)) return null;
         throw error;
       });
       if (!placed) {
+        const control = resolved.cardId
+          ? await cards.checkControls(resolved.cardId, context)
+          : null;
         return {
           authorization_id: authorizationId,
           status: 'DECLINED' as AuthorizationStatus,
-          decline_reason: 'INSUFFICIENT_FUNDS' as DeclineReason,
+          decline_reason: control?.decline_reason ?? ('INSUFFICIENT_FUNDS' as DeclineReason),
           amount_authorized: { value: 0, currency: request.amount.currency },
           expires_at: now.toISOString(),
         };
-      }
-
-      if (resolved.cardId) {
-        await cards.recordSpend(resolved.cardId, request.amount.value);
       }
 
       return {
@@ -390,14 +393,21 @@ export function createMerchantService(db: D1Database): MerchantService {
       }
 
       // Determine capture amount
-      const captureAmount =
-        request.amount?.value || authorization.amount.value - authorization.amount_captured;
+      const captureAmount = requestedAmount(
+        request.amount,
+        authorization.amount.currency,
+        authorization.amount.value - authorization.amount_captured
+      );
 
       if (captureAmount > authorization.amount.value - authorization.amount_captured) {
         throw Errors.validationError({
           amount: ['Capture amount exceeds remaining authorized amount'],
         });
       }
+
+      const merchantAccount = await ledger.getAccount(authorization.merchant_account_id);
+      if (merchantAccount?.status === 'FROZEN') throw Errors.accountFrozen(merchantAccount.id);
+      if (merchantAccount?.status === 'CLOSED') throw Errors.accountClosed(merchantAccount.id);
 
       const now = await getNow(db);
       const settlesAt = new Date(now.getTime() + 24 * 60 * 60 * 1000); // T+1
@@ -409,6 +419,10 @@ export function createMerchantService(db: D1Database): MerchantService {
           sql: `EXISTS (SELECT 1 FROM authorizations
                   WHERE id = ? AND status = 'APPROVED' AND amount_captured = ?)`,
           params: [authorization.id, authorization.amount_captured],
+        },
+        {
+          sql: `(SELECT status FROM accounts WHERE id = ?) NOT IN ('FROZEN', 'CLOSED')`,
+          params: [authorization.merchant_account_id],
         },
       ]);
 
@@ -486,19 +500,22 @@ export function createMerchantService(db: D1Database): MerchantService {
         });
       }
 
-      if (!['CAPTURE', 'PAYMENT', 'TRANSFER'].includes(originalTransaction.type)) {
+      if (!RETURNABLE_TYPES.includes(originalTransaction.type)) {
         throw Errors.validationError({
           original_transaction_id: ['Cannot refund this transaction type'],
         });
       }
 
       // Determine refund amount
-      const remaining = await returnable(originalTransaction);
-      const refundAmount = request.amount?.value || remaining;
+      const remaining = await returnable(db, originalTransaction);
+      const refundAmount =
+        remaining > 0
+          ? requestedAmount(request.amount, originalTransaction.amount.currency, remaining)
+          : 0;
 
       if (remaining <= 0 || refundAmount > remaining) {
         throw Errors.validationError({
-          amount: [`Refund exceeds the ${formatAmount({ value: remaining, currency: originalTransaction.amount.currency }).display} not yet refunded or charged back`],
+          amount: [`Refund exceeds the ${formatAmount({ value: remaining, currency: originalTransaction.amount.currency }).display} not yet returned to the payer`],
         });
       }
 
@@ -510,7 +527,7 @@ export function createMerchantService(db: D1Database): MerchantService {
         credit_account: originalTransaction.debit_account, // Customer
         reference: `REFUND-${request.original_transaction_id}`,
         memo: request.reason || 'Refund',
-        only_if: withinOriginal(originalTransaction, refundAmount),
+        only_if: withinPayment(originalTransaction, refundAmount),
         parent_transaction_id: request.original_transaction_id,
         agent_id: agentId,
       });
@@ -615,11 +632,21 @@ export function createMerchantService(db: D1Database): MerchantService {
         });
       }
 
-      const remaining = await returnable(transaction);
-      const chargebackAmount = amount?.value || transaction.amount.value;
+      if (!RETURNABLE_TYPES.includes(transaction.type)) {
+        throw Errors.validationError({
+          transaction_id: ['Cannot charge back this transaction type'],
+        });
+      }
+
+      const remaining = await returnable(db, transaction);
+      const chargebackAmount = requestedAmount(
+        amount,
+        transaction.amount.currency,
+        transaction.amount.value
+      );
       if (chargebackAmount > remaining) {
         throw Errors.validationError({
-          amount: [`Chargeback exceeds the ${formatAmount({ value: remaining, currency: transaction.amount.currency }).display} not yet refunded or charged back`],
+          amount: [`Chargeback exceeds the ${formatAmount({ value: remaining, currency: transaction.amount.currency }).display} not yet returned to the payer`],
         });
       }
       const chargebackId = generateAuthorizationId().replace('AUTH', 'CHB');
@@ -631,10 +658,13 @@ export function createMerchantService(db: D1Database): MerchantService {
         throw Errors.accountNotFound(transaction.debit_account);
       }
 
-      // Debit merchant, credit customer (provisional), and record the dispute
+      // Debit merchant, credit customer (provisional), and record the dispute.
+      // The dispute names the entry, so that it is reversed if the merchant wins.
+      const chargebackTransactionId = generateUUID();
       await ledger.postBatch(
         [
           {
+            id: chargebackTransactionId,
             type: 'CHARGEBACK',
             amount: { value: chargebackAmount, currency: transaction.amount.currency },
             debit_account: transaction.credit_account, // Merchant
@@ -643,7 +673,7 @@ export function createMerchantService(db: D1Database): MerchantService {
             memo: `Chargeback: ${reasonCode}`,
             parent_transaction_id: transactionId,
             agent_id: agentId,
-            only_if: withinOriginal(transaction, chargebackAmount),
+            only_if: withinPayment(transaction, chargebackAmount),
           },
         ],
         [
@@ -651,8 +681,9 @@ export function createMerchantService(db: D1Database): MerchantService {
             .prepare(
               `INSERT INTO disputes (
                 id, transaction_id, customer_id, reason, status,
+                provisional_credit_amount, provisional_credit_transaction_id,
                 respond_by, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
             )
             .bind(
               chargebackId,
@@ -660,6 +691,8 @@ export function createMerchantService(db: D1Database): MerchantService {
               customerAccount.owner_id,
               reasonCode,
               'OPEN',
+              chargebackAmount,
+              chargebackTransactionId,
               respondBy.toISOString(),
               now.toISOString(),
               now.toISOString()
@@ -676,20 +709,29 @@ export function createMerchantService(db: D1Database): MerchantService {
   };
 }
 
+/** The amount asked for, or everything left when none is given. */
+function requestedAmount(amount: Amount | undefined, currency: string, remaining: number): number {
+  if (!amount) return remaining;
+  if (amount.currency !== currency) throw Errors.currencyMismatch(currency, amount.currency);
+  if (amount.value <= 0) throw Errors.invalidAmount('Amount must be positive');
+  return amount.value;
+}
+
 /**
  * Resolve a card token to an account ID
  * In a real system, this would involve secure token vault lookup
  */
 async function resolveCardToken(
   db: D1Database,
-  cardToken: string
+  cardToken: string,
+  testCards: boolean
 ): Promise<{ accountId: string; cardId?: string } | null> {
   const card = await createCardService(db).getCardByToken(cardToken);
   if (card) return { accountId: card.account_id, cardId: card.id };
 
-  // Test shorthand: CARD-{account_id} charges the account directly, with no
+  // Development shorthand: CARD-{account_id} charges the account directly, with no
   // issued card behind it (format: CARD-XX-RETL-XXXXXXXX-XX)
-  if (cardToken.startsWith('CARD-') && cardToken.includes('-RETL-')) {
+  if (testCards && cardToken.startsWith('CARD-') && cardToken.includes('-RETL-')) {
     return { accountId: cardToken.substring(5) };
   }
 

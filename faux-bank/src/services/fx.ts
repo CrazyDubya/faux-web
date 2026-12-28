@@ -175,7 +175,7 @@ export function createFxService(db: D1Database): FxService {
             credit_account: FX_POSITION_ACCOUNTS[quote.sell_currency],
             reference: request.reference ?? quote.id,
             memo,
-            idempotency_key: `FX-${quote.id}`,
+            idempotency_key: `system:FX-${quote.id}`,
             agent_id: agentId,
           },
           {

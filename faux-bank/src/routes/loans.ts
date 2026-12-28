@@ -11,10 +11,11 @@ import {
   PayoffQuoteRequest,
   UpdateEscrowRequest,
 } from '../types';
+import { accountScope } from '../services/account-scope';
 import { createLoanService, previewAmortization } from '../services/loans';
 import { requireCapability } from '../middleware/auth';
 import { Errors, errorResponse, handleError } from '../utils/errors';
-import { assertAccountAccess, withMovementLimits, canAccessAccount, Env } from './helpers';
+import { assertAccountAccess, assertTransactionType, withMovementLimits, Env } from './helpers';
 
 const loans = new Hono<{ Bindings: Env }>();
 loans.onError((error, c) => errorResponse(c, handleError(error)));
@@ -35,7 +36,7 @@ loans.post(
     const request = c.req.valid('json');
     if (request.disbursement_account_id) assertAccountAccess(c, request.disbursement_account_id);
     const service = createLoanService(c.env.DB);
-    return c.json(await withMovementLimits(c, request.principal.value, () =>
+    return c.json(await withMovementLimits(c, 'LOAN_DISBURSEMENT', request.principal.value, () =>
         service.originateLoan(request, c.get('agentId'))
       ), 201);
   }
@@ -55,8 +56,11 @@ loans.get(
     })
   ),
   async (c) => {
-    const found = await createLoanService(c.env.DB).listLoans(c.req.valid('query'));
-    return c.json({ loans: found.filter((loan) => canAccessAccount(c, loan.account_id)) });
+    const found = await createLoanService(c.env.DB).listLoans({
+      ...c.req.valid('query'),
+      scope: accountScope(c.get('agent')),
+    });
+    return c.json({ loans: found });
   }
 );
 
@@ -110,7 +114,7 @@ loans.post(
     const loan = await loadLoan(c, c.req.param('loanId'));
     assertAccountAccess(c, request.from_account_id);
     const service = createLoanService(c.env.DB);
-    return c.json(await withMovementLimits(c, request.amount.value, () =>
+    return c.json(await withMovementLimits(c, 'LOAN_PAYMENT', request.amount.value, () =>
         service.makePayment(loan.id, request, c.get('agentId'))
       ), 201);
   }
@@ -134,6 +138,7 @@ loans.post(
   zValidator('json', DisburseEscrowRequest),
   async (c) => {
     const loan = await loadLoan(c, c.req.param('loanId'));
+    assertTransactionType(c, 'ESCROW');
     const service = createLoanService(c.env.DB);
     return c.json(await service.disburseEscrow(loan.id, c.req.valid('json'), c.get('agentId')));
   }

@@ -42,8 +42,9 @@ import {
   allocatePayment,
   MICROS_PER_CENT,
 } from '../utils/money';
+import { accountScope, AccountScope } from './account-scope';
 import { createCustomerService } from './customers';
-import { createLedgerService, PostTransactionRequest } from './ledger';
+import { createLedgerService, isDuplicateKey, PostTransactionRequest } from './ledger';
 import { SYSTEM_ACCOUNTS } from './system-accounts';
 
 /**
@@ -63,6 +64,7 @@ import { SYSTEM_ACCOUNTS } from './system-accounts';
 const PAYOFF_QUOTE_DAYS = 10;
 
 export interface ListLoansOptions {
+  scope?: AccountScope;
   customer_id?: string;
   status?: LoanStatus;
   delinquency_bucket?: DelinquencyBucket;
@@ -173,6 +175,11 @@ export function createLoanService(db: D1Database): LoanService {
       const firstPaymentDate =
         request.first_payment_date ??
         setDayOfMonth(addMonths(originationDate, 1), request.payment_day);
+      if (firstPaymentDate <= originationDate) {
+        throw Errors.validationError({
+          first_payment_date: ['The first payment must fall due after today'],
+        });
+      }
       const maturityDate = addMonths(firstPaymentDate, request.term_months - 1);
 
       const paymentAmount = calculateMonthlyPayment(
@@ -196,6 +203,15 @@ export function createLoanService(db: D1Database): LoanService {
         }
         if (target.status === 'FROZEN') throw Errors.accountFrozen(disbursementAccountId);
         if (target.status === 'CLOSED') throw Errors.accountClosed(disbursementAccountId);
+        const owed = await db
+          .prepare(`SELECT id FROM loans WHERE account_id = ?`)
+          .bind(disbursementAccountId)
+          .first();
+        if (owed) {
+          throw Errors.validationError({
+            disbursement_account_id: ['Proceeds cannot be paid into a loan'],
+          });
+        }
         if (target.currency !== currency) throw Errors.currencyMismatch(target.currency, currency);
       }
 
@@ -323,8 +339,9 @@ export function createLoanService(db: D1Database): LoanService {
     },
 
     async listLoans(options: ListLoansOptions = {}) {
-      let query = `SELECT * FROM loans WHERE 1 = 1`;
-      const params: unknown[] = [];
+      const scope = options.scope ?? accountScope(null);
+      let query = `SELECT * FROM loans WHERE ${scope.on('account_id')}`;
+      const params: unknown[] = [...scope.params()];
 
       if (options.customer_id) {
         query += ` AND customer_id = ?`;
@@ -605,7 +622,11 @@ export function createLoanService(db: D1Database): LoanService {
         );
       }
 
-      await ledger.postBatch(entries, statements);
+      await ledger.postBatch(entries, statements).catch((error) => {
+        throw request.idempotency_key && isDuplicateKey(error)
+          ? Errors.duplicateTransaction(request.idempotency_key)
+          : error;
+      });
 
       return {
         loan_id: loanId,
@@ -846,15 +867,23 @@ export function createLoanService(db: D1Database): LoanService {
         const perDiem = dailyAccrualMicros(principal, rateBps, yearLength);
         const accrual = perDiem * elapsedDays;
 
-        await db
+        // Unless an overlapping run has accrued these days already.
+        const accrued = await db
           .prepare(
             `UPDATE loans SET
               accrued_interest_micros = accrued_interest_micros + ?,
               last_accrual_date = ?, updated_at = ?
-             WHERE id = ?`
+             WHERE id = ? AND last_accrual_date IS ?`
           )
-          .bind(accrual, businessDate, (await getNow(db)).toISOString(), loanId)
+          .bind(
+            accrual,
+            businessDate,
+            (await getNow(db)).toISOString(),
+            loanId,
+            (r.last_accrual_date as string) ?? null
+          )
           .run();
+        if (accrued.meta.changes === 0) continue;
 
         accruedCount++;
         totalMicros += accrual;
@@ -894,6 +923,10 @@ export function createLoanService(db: D1Database): LoanService {
         const daysPastDue = Math.max(0, daysBetween(nextDue, businessDate));
         const bucket = delinquencyBucketFor(daysPastDue);
 
+        // Closing out an old day late must not turn the count back, or the
+        // grace period would lapse, and be charged for, a second time.
+        if (daysPastDue < previousDpd) continue;
+
         // The late fee is assessed once, when the grace period lapses.
         const crossedGracePeriod =
           previousDpd < LATE_FEE_GRACE_DAYS && daysPastDue >= LATE_FEE_GRACE_DAYS;
@@ -911,8 +944,12 @@ export function createLoanService(db: D1Database): LoanService {
                 credit_account: r.account_id as string,
                 reference: loanId,
                 memo: `Charged off at ${daysPastDue} days past due`,
-                idempotency_key: `CHARGEOFF-${loanId}`,
+                idempotency_key: `system:CHARGEOFF-${loanId}`,
                 effective_at: endOfDay(businessDate),
+                only_if: {
+                  sql: `(SELECT current_principal FROM loans WHERE id = ?) = ?`,
+                  params: [loanId, currentPrincipal],
+                },
               },
             ],
             [
@@ -938,12 +975,13 @@ export function createLoanService(db: D1Database): LoanService {
           continue;
         }
 
-        await db
+        // Unless a payment or an overlapping run has changed it meanwhile.
+        const updated = await db
           .prepare(
             `UPDATE loans SET
               days_past_due = ?, delinquency_bucket = ?, status = ?,
               fees_due = fees_due + ?, updated_at = ?
-             WHERE id = ?`
+             WHERE id = ? AND days_past_due = ? AND next_due_date = ?`
           )
           .bind(
             daysPastDue,
@@ -951,9 +989,12 @@ export function createLoanService(db: D1Database): LoanService {
             status,
             crossedGracePeriod ? lateFee : 0,
             now,
-            loanId
+            loanId,
+            previousDpd,
+            nextDue
           )
           .run();
+        if (updated.meta.changes === 0) continue;
 
         if (crossedGracePeriod) {
           feesAssessed++;

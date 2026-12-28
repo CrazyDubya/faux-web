@@ -40,8 +40,9 @@ import {
   nextBusinessDay,
   toBusinessDate,
 } from '../utils/dates';
-import { createLedgerService, PostTransactionRequest } from './ledger';
+import { createLedgerService, isDuplicateKey, PostTransactionRequest } from './ledger';
 import { createRegulatoryService } from './regulatory';
+import { accountScope, AccountScope } from './account-scope';
 import { createCustomerService } from './customers';
 import { assertNetworkAvailable } from './failure-injection';
 import { SYSTEM_ACCOUNTS } from './system-accounts';
@@ -62,6 +63,7 @@ import { SYSTEM_ACCOUNTS } from './system-accounts';
 export const SAME_DAY_CUTOFF_UTC_HOUR = 21;
 
 export interface ListAchOptions {
+  scope?: AccountScope;
   account_id?: string;
   status?: AchTransferStatus;
   direction?: AchDirection;
@@ -69,6 +71,7 @@ export interface ListAchOptions {
 }
 
 export interface ListWireOptions {
+  scope?: AccountScope;
   account_id?: string;
   status?: WireStatus;
   limit?: number;
@@ -132,27 +135,29 @@ export function createTransferService(db: D1Database): TransferService {
     speed: AchSettlementSpeed,
     effectiveDate: string
   ): Promise<string> {
-    const existing = await db
+    // Two requests may open the day's batch at once; the loser joins the winner's.
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO ach_batches (id, status, settlement_speed, effective_date, created_at)
+         VALUES (?, 'OPEN', ?, ?, ?)`
+      )
+      .bind(generateAchBatchId(), speed, effectiveDate, (await getNow(db)).toISOString())
+      .run();
+    const batch = await db
       .prepare(
         `SELECT id FROM ach_batches
          WHERE settlement_speed = ? AND effective_date = ? AND status = 'OPEN'`
       )
       .bind(speed, effectiveDate)
       .first();
-
-    if (existing) return existing.id as string;
-
-    const batchId = generateAchBatchId();
-    await db
-      .prepare(
-        `INSERT INTO ach_batches (id, status, settlement_speed, effective_date, created_at)
-         VALUES (?, 'OPEN', ?, ?, ?)`
-      )
-      .bind(batchId, speed, effectiveDate, (await getNow(db)).toISOString())
-      .run();
-
-    return batchId;
+    if (!batch) throw Errors.conflict();
+    return batch.id as string;
   }
+
+  /** Report a key taken by a simultaneous request like one found beforehand. */
+  const orDuplicate = (key: string | undefined) => (error: unknown) => {
+    throw key && isDuplicateKey(error) ? Errors.duplicateTransaction(key) : error;
+  };
 
   async function readFee(key: string, fallback: number): Promise<number> {
     const row = await db
@@ -204,7 +209,11 @@ export function createTransferService(db: D1Database): TransferService {
         context: 'ACH_TRANSFER',
         customer_id: account.owner_id,
       });
-      if (screening.status !== 'CLEAR') {
+      const cleared =
+        screening.status === 'CLEAR' ||
+        (screening.status === 'POTENTIAL_MATCH' &&
+          (await regulatory.wasCleared(account.owner_id, request.counterparty.name)));
+      if (!cleared) {
         throw Errors.sanctionsMatch(
           request.counterparty.name,
           screening.highest_score,
@@ -300,7 +309,7 @@ export function createTransferService(db: D1Database): TransferService {
             request.direction === 'DEBIT' ? request.amount.value : 0,
             batchId
           ),
-      ]);
+      ]).catch(orDuplicate(request.idempotency_key));
 
       const created = await this.getAchTransfer(transferId);
       if (!created) throw Errors.internalError('ACH transfer did not persist');
@@ -316,8 +325,9 @@ export function createTransferService(db: D1Database): TransferService {
     },
 
     async listAchTransfers(options: ListAchOptions = {}) {
-      let query = `SELECT * FROM ach_transfers WHERE 1 = 1`;
-      const params: unknown[] = [];
+      const scope = options.scope ?? accountScope(null);
+      let query = `SELECT * FROM ach_transfers WHERE ${scope.on('account_id')}`;
+      const params: unknown[] = [...scope.params()];
 
       if (options.account_id) {
         query += ` AND account_id = ?`;
@@ -351,8 +361,9 @@ export function createTransferService(db: D1Database): TransferService {
 
       const now = (await getNow(db)).toISOString();
 
-      // Give back funds that were debited at origination. The idempotency key
-      // makes a concurrent second cancellation fail outright.
+      // Everything depends on the entry still being pending as it is written, so
+      // it cannot also be submitted, or taken out of its batch twice.
+      const pending = `EXISTS (SELECT 1 FROM ach_transfers WHERE id = ? AND status = 'PENDING')`;
       const entries: PostTransactionRequest[] = [];
       if (transfer.direction === 'CREDIT' && transfer.transaction_id) {
         entries.push({
@@ -361,8 +372,9 @@ export function createTransferService(db: D1Database): TransferService {
           debit_account: SYSTEM_ACCOUNTS.ACH_SETTLEMENT,
           credit_account: transfer.account_id,
           reference: `CANCEL-${transferId}`,
-          idempotency_key: `ACHCANCEL-${transferId}`,
+          idempotency_key: `system:ACHCANCEL-${transferId}`,
           memo: 'ACH transfer canceled before submission',
+          only_if: { sql: pending, params: [transferId] },
           parent_transaction_id: transfer.transaction_id,
         });
       }
@@ -374,20 +386,27 @@ export function createTransferService(db: D1Database): TransferService {
               entry_count = entry_count - 1,
               total_credits = total_credits - ?,
               total_debits = total_debits - ?
-             WHERE id = ?`
+             WHERE id = ? AND ${pending}`
           )
           .bind(
             transfer.direction === 'CREDIT' ? transfer.amount.value : 0,
             transfer.direction === 'DEBIT' ? transfer.amount.value : 0,
-            transfer.batch_id ?? null
+            transfer.batch_id ?? null,
+            transferId
           ),
         db
-          .prepare(`UPDATE ach_transfers SET status = 'CANCELED', updated_at = ? WHERE id = ?`)
+          .prepare(
+            `UPDATE ach_transfers SET status = 'CANCELED', updated_at = ?
+             WHERE id = ? AND status = 'PENDING'`
+          )
           .bind(now, transferId),
       ]);
 
       const canceled = await this.getAchTransfer(transferId);
       if (!canceled) throw Errors.transferNotFound(transferId);
+      if (canceled.status !== 'CANCELED') {
+        throw Errors.transferNotCancelable(transferId, canceled.status);
+      }
       return canceled;
     },
 
@@ -436,7 +455,7 @@ export function createTransferService(db: D1Database): TransferService {
             transfer.direction === 'CREDIT' ? transfer.account_id : SYSTEM_ACCOUNTS.EXTERNAL,
           reference: `RETURN-${transferId}`,
           memo: `${request.return_code}: ${codeInfo.description}`,
-          idempotency_key: `ACHRETURN-${transferId}`,
+          idempotency_key: `system:ACHRETURN-${transferId}`,
           parent_transaction_id: transfer.transaction_id,
           agent_id: agentId,
           allow_overdraft: true,
@@ -524,6 +543,15 @@ export function createTransferService(db: D1Database): TransferService {
       for (const row of dueBatches.results || []) {
         const batchId = (row as Record<string, unknown>).id as string;
 
+        // An entry can join a batch in the moment it is being submitted.
+        await db
+          .prepare(
+            `UPDATE ach_transfers SET status = 'SUBMITTED', updated_at = ?
+             WHERE batch_id = ? AND status = 'PENDING'`
+          )
+          .bind(now, batchId)
+          .run();
+
         const entries = await db
           .prepare(`SELECT * FROM ach_transfers WHERE batch_id = ? AND status = 'SUBMITTED'`)
           .bind(batchId)
@@ -543,7 +571,7 @@ export function createTransferService(db: D1Database): TransferService {
                 debit_account: SYSTEM_ACCOUNTS.ACH_SETTLEMENT,
                 credit_account: SYSTEM_ACCOUNTS.EXTERNAL,
                 reference: `SETTLE-${entry.id}`,
-                idempotency_key: `ACHSETTLE-${entry.id}`,
+                idempotency_key: `system:ACHSETTLE-${entry.id}`,
                 effective_at: now,
                 memo: `ACH credit settled to ${entry.counterparty.name}`,
               });
@@ -555,7 +583,7 @@ export function createTransferService(db: D1Database): TransferService {
                 debit_account: SYSTEM_ACCOUNTS.EXTERNAL,
                 credit_account: entry.account_id,
                 reference: `SETTLE-${entry.id}`,
-                idempotency_key: `ACHSETTLE-${entry.id}`,
+                idempotency_key: `system:ACHSETTLE-${entry.id}`,
                 effective_at: now,
                 memo: `ACH debit collected from ${entry.counterparty.name}`,
               });
@@ -743,7 +771,8 @@ export function createTransferService(db: D1Database): TransferService {
           nowIso,
           nowIso
         )
-        .run();
+        .run()
+        .catch(orDuplicate(request.idempotency_key));
 
       // A wire that cleared screening goes out immediately.
       if (cleared) {
@@ -764,8 +793,9 @@ export function createTransferService(db: D1Database): TransferService {
     },
 
     async listWireTransfers(options: ListWireOptions = {}) {
-      let query = `SELECT * FROM wire_transfers WHERE 1 = 1`;
-      const params: unknown[] = [];
+      const scope = options.scope ?? accountScope(null);
+      let query = `SELECT * FROM wire_transfers WHERE ${scope.on('account_id')}`;
+      const params: unknown[] = [...scope.params()];
 
       if (options.account_id) {
         query += ` AND account_id = ?`;
@@ -806,6 +836,11 @@ export function createTransferService(db: D1Database): TransferService {
         }
       }
 
+      // The customer may have been barred while the wire was held.
+      const account = await ledger.getAccount(wire.account_id);
+      if (!account) throw Errors.accountNotFound(wire.account_id);
+      await customers.assertCanTransact(account.owner_id);
+
       await assertNetworkAvailable(db, 'FAUXWIRE', wire.amount.value);
 
       const now = await getNow(db);
@@ -824,7 +859,11 @@ export function createTransferService(db: D1Database): TransferService {
           credit_account: SYSTEM_ACCOUNTS.EXTERNAL,
           reference: wireId,
           memo: `Wire to ${wire.beneficiary.name}`,
-          idempotency_key: `WIRE-${wireId}`,
+          idempotency_key: `system:WIRE-${wireId}`,
+          only_if: {
+            sql: `EXISTS (SELECT 1 FROM wire_transfers WHERE id = ? AND status IN ('PENDING', 'SCREENING'))`,
+            params: [wireId],
+          },
           agent_id: agentId,
         },
       ];
@@ -879,12 +918,14 @@ export function createTransferService(db: D1Database): TransferService {
       // Nothing is debited before release, so there is no posting to unwind.
 
       const now = (await getNow(db)).toISOString();
-      await db
+      const refused = await db
         .prepare(
-          `UPDATE wire_transfers SET status = 'REJECTED', rejection_reason = ?, updated_at = ? WHERE id = ?`
+          `UPDATE wire_transfers SET status = 'REJECTED', rejection_reason = ?, updated_at = ?
+           WHERE id = ? AND status IN ('PENDING', 'SCREENING')`
         )
         .bind(reason, now, wireId)
         .run();
+      if (refused.meta.changes === 0) throw Errors.conflict();
 
       const rejected = await this.getWireTransfer(wireId);
       if (!rejected) throw Errors.transferNotFound(wireId);
@@ -913,7 +954,7 @@ export function createTransferService(db: D1Database): TransferService {
             debit_account: SYSTEM_ACCOUNTS.EXTERNAL,
             credit_account: wire.account_id,
             reference: `RECALL-${wireId}`,
-            idempotency_key: `RECALL-${wireId}`,
+            idempotency_key: `system:RECALL-${wireId}`,
             memo: `Wire recall: ${request.reason}`,
             parent_transaction_id: wire.transaction_id,
             agent_id: agentId,
