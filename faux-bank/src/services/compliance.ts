@@ -13,7 +13,7 @@ import {
 import { generateDisputeId, generateKycId, generateUUID } from '../utils/ids';
 import { Errors } from '../utils/errors';
 import { getNow } from '../utils/clock';
-import { accountScope, AccountScope } from './account-scope';
+import { accountScope, AccountScope, CustomerScope } from './account-scope';
 import { createLedgerService, PostTransactionRequest } from './ledger';
 import { returnable, RETURNABLE_TYPES, withinPayment } from './returns';
 import { FX_POSITION_ACCOUNTS, SYSTEM_ACCOUNTS } from './system-accounts';
@@ -56,6 +56,7 @@ export interface ComplianceService {
   listKycVerifications(options?: {
     customer_id?: string;
     status?: KycStatus;
+    scope?: CustomerScope;
   }): Promise<(KycVerification & { customer_name: string })[]>;
   /** Decide a pending verification. A decision is final. */
   reviewKyc(
@@ -426,8 +427,9 @@ export function createComplianceService(db: D1Database): ComplianceService {
 
     async listKycVerifications(options = {}) {
       let query = `SELECT k.*, c.name AS customer_name FROM kyc_verifications k
-                   JOIN customers c ON c.id = k.customer_id WHERE 1 = 1`;
-      const params: unknown[] = [];
+                   JOIN customers c ON c.id = k.customer_id
+                   WHERE ${options.scope?.on('k.customer_id') ?? '1'}`;
+      const params: unknown[] = [...(options.scope?.params() ?? [])];
       if (options.customer_id) {
         query += ` AND k.customer_id = ?`;
         params.push(options.customer_id);

@@ -49,3 +49,20 @@ export function accountScope(agent: Pick<Agent, 'account_patterns'> | null): Acc
       globs.length ? Array.from({ length: columns }, () => JSON.stringify(globs)) : [],
   };
 }
+
+/**
+ * The customers an agent may see: those with an account in its scope, and those
+ * it onboarded itself, who may not have an account yet.
+ */
+export function customerScope(agent: Pick<Agent, 'id' | 'account_patterns'>): Omit<AccountScope, 'any'> {
+  if (!agent.account_patterns?.length) return { on: () => '1', params: () => [] };
+  const accounts = accountScope(agent);
+  return {
+    on: (column) => `(${column} IN (SELECT owner_id FROM accounts WHERE ${accounts.on('accounts.id')})
+      OR ${column} IN (SELECT customer_id FROM customer_risk_history
+                       WHERE previous_rating IS NULL AND changed_by = ?))`,
+    params: () => [...accounts.params(), agent.id],
+  };
+}
+
+export type CustomerScope = ReturnType<typeof customerScope>;

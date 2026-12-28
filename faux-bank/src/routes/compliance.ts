@@ -10,9 +10,10 @@ import {
 } from '../types';
 import { createComplianceService } from '../services/compliance';
 import { createLedgerService } from '../services/ledger';
-import { accountScope } from '../services/account-scope';
+import { accountScope, customerScope } from '../services/account-scope';
 import { requireCapability, validateTransactionAccess } from '../middleware/auth';
 import { Errors, errorResponse, handleError } from '../utils/errors';
+import { assertCustomerAccess } from './helpers';
 
 type Env = {
   DB: D1Database;
@@ -49,6 +50,7 @@ compliance.post(
       const request = c.req.valid('json');
       const complianceService = createComplianceService(c.env.DB);
 
+      await assertCustomerAccess(c, request.customer_id);
       const result = await complianceService.submitKycVerification(request);
 
       return c.json(result, 202);
@@ -71,7 +73,7 @@ compliance.get(
   async (c) => {
     try {
       const service = createComplianceService(c.env.DB);
-      return c.json({ verifications: await service.listKycVerifications(c.req.valid('query')) });
+      return c.json({ verifications: await service.listKycVerifications({ ...c.req.valid('query'), scope: customerScope(c.get('agent')) }) });
     } catch (error) {
       return errorResponse(c, handleError(error));
     }
@@ -89,7 +91,10 @@ compliance.post(
     try {
       const { approved, notes } = c.req.valid('json');
       const id = c.req.param('verificationId');
-      await createComplianceService(c.env.DB).reviewKyc(id, approved, notes, c.get('agentId'));
+      const service = createComplianceService(c.env.DB);
+      const verification = await service.getKycVerification(id);
+      if (verification) await assertCustomerAccess(c, verification.customer_id);
+      await service.reviewKyc(id, approved, notes, c.get('agentId'));
       return c.json({ success: true, status: approved ? 'APPROVED' : 'REJECTED' });
     } catch (error) {
       return errorResponse(c, handleError(error));
@@ -115,6 +120,7 @@ compliance.get(
           verification_id: ['Verification not found'],
         }));
       }
+      await assertCustomerAccess(c, verification.customer_id);
 
       return c.json({
         verification_id: verification.id,

@@ -25,6 +25,7 @@ import {
 import { Errors } from '../utils/errors';
 import { getNow } from '../utils/clock';
 import { applyCursor, encodeCursor } from '../utils/cursor';
+import { CustomerScope } from './account-scope';
 import { createRegulatoryService } from './regulatory';
 
 /**
@@ -45,6 +46,7 @@ export interface BeneficialOwnershipCheck {
 }
 
 export interface ListCustomersOptions {
+  scope?: CustomerScope;
   /** Text found in the name, email or ID. */
   q?: string;
   type?: CustomerType;
@@ -219,8 +221,8 @@ export function createCustomerService(db: D1Database): CustomerService {
 
     async listCustomers(options: ListCustomersOptions = {}) {
       const limit = Math.min(options.limit ?? 50, 200);
-      let query = `SELECT * FROM customers WHERE 1 = 1`;
-      const params: unknown[] = [];
+      let query = `SELECT * FROM customers WHERE ${options.scope?.on('customers.id') ?? '1'}`;
+      const params: unknown[] = [...(options.scope?.params() ?? [])];
 
       if (options.q) {
         query += ` AND instr(lower(id || ' ' || name || ' ' || COALESCE(email, '')), lower(?))`;

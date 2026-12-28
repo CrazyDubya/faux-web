@@ -165,13 +165,14 @@ Each agent has a request limit and a transaction limit per minute, plus an amoun
 
 ### Listings
 
-`GET /v1/accounts`, `/v1/transactions`, `/v1/customers` and `/v1/commercial/merchant/authorizations` take `q`, `limit` and `cursor`, and return `next_cursor` while there is more. Results stay within the agent's account scope, except customers, which have none.
+`GET /v1/accounts`, `/v1/transactions`, `/v1/customers` and `/v1/commercial/merchant/authorizations` take `q`, `limit` and `cursor`, and return `next_cursor` while there is more. Results stay within the agent's scope.
 
 ### Agent Scope
 
 `POST /v1/agents/:id/scope` limits an agent to account patterns, transaction types and amounts:
 
 - An agent may only debit accounts in its scope. It may pay any account.
+- It sees customers who have an account in its scope, or whom it onboarded, along with their verifications, screenings and reports. It can open accounts and loans only for them.
 - The bank's own accounts match no pattern. Only an `ADMIN` agent can debit them, and none can freeze or close them.
 - `FEE` and `ADJUSTMENT` entries are for `ADMIN` agents.
 - Idempotency keys starting with `system:` are reserved for the bank.

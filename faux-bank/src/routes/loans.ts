@@ -15,7 +15,7 @@ import { accountScope } from '../services/account-scope';
 import { createLoanService, previewAmortization } from '../services/loans';
 import { requireCapability } from '../middleware/auth';
 import { Errors, errorResponse, handleError } from '../utils/errors';
-import { assertAccountAccess, assertTransactionType, withMovementLimits, Env } from './helpers';
+import { assertAccountAccess, assertCustomerAccess, assertTransactionType, withMovementLimits, Env } from './helpers';
 
 const loans = new Hono<{ Bindings: Env }>();
 loans.onError((error, c) => errorResponse(c, handleError(error)));
@@ -34,6 +34,7 @@ loans.post(
   zValidator('json', OriginateLoanRequest),
   async (c) => {
     const request = c.req.valid('json');
+    await assertCustomerAccess(c, request.customer_id);
     if (request.disbursement_account_id) assertAccountAccess(c, request.disbursement_account_id);
     const service = createLoanService(c.env.DB);
     return c.json(await withMovementLimits(c, 'LOAN_DISBURSEMENT', request.principal.value, () =>
