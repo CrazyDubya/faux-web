@@ -248,8 +248,8 @@ export class ConversationEvaluator {
     const prompt = this.buildEvaluationPrompt(result, persona, isAdversarial ?? false);
 
     const response = await this.claude!.messages.create({
-      model: this.config.judgeModel ?? 'claude-sonnet-4-20250514',
-      max_tokens: 1000,
+      model: this.config.judgeModel ?? 'claude-sonnet-5-6',
+      max_tokens: 8000, // thinking counts toward this
       system: 'You are an expert at evaluating customer service conversations. Provide objective, detailed assessments.',
       messages: [{ role: 'user', content: prompt }],
     });

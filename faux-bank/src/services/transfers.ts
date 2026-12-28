@@ -723,6 +723,7 @@ export function createTransferService(db: D1Database): TransferService {
         name: request.beneficiary.name,
         country: request.beneficiary.country,
         context: 'WIRE_TRANSFER',
+        customer_id: account.owner_id,
         reference_id: wireId,
       });
 

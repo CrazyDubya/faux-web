@@ -117,6 +117,46 @@ describe('agent scope', () => {
     expect((await attempt('GET', '/transfers/wire?limit=1', undefined, token)).body.transfers).toHaveLength(1);
   });
 
+  it('keeps customers without an account in scope out of sight and out of reach', async () => {
+    const other = await bank.customer('Private Person');
+    await bank.account(other, 'SV', 100);
+    const { verification_id } = await bank.call('POST', '/compliance/kyc/verify', { customer_id: other, verification_type: 'IDENTITY' }, 202);
+    const report = { customer_id: other, activity_type: 'STRUCTURING', suspect_identified: true, amount: usd(1_000_000), activity_start_date: '2026-05-01', activity_end_date: '2026-05-02', narrative: 'n' };
+    const sar = await bank.call('POST', '/regulatory/sars', report, 201);
+    const token = await agent('local', 'ADMIN', ['CUSTOMER_READ', 'CUSTOMER_WRITE', 'COMPLIANCE_READ', 'COMPLIANCE_WRITE', 'REGULATORY_READ', 'REGULATORY_FILE', 'SANCTIONS_SCREEN', 'ACCOUNT_WRITE', 'LOAN_ORIGINATE'], { account_patterns: ['CH-*'] });
+
+    const refused: [string, string, unknown?][] = [
+      ['GET', `/customers/${other}`],
+      ['PATCH', `/customers/${other}`, { occupation: 'x' }],
+      ['POST', `/customers/${other}/risk-rating`, { risk_rating: 'LOW', reason: 'x' }],
+      ['GET', `/customers/${other}/beneficial-owners`],
+      ['GET', '/customers/CUST-NOBODY'],
+      ['POST', '/accounts', { type: 'CH', segment: 'RETL', owner_id: other }],
+      ['POST', '/loans', { customer_id: other, product: 'PERSONAL', principal: usd(1_000), interest_rate_bps: 0, term_months: 1 }],
+      ['GET', `/compliance/kyc/${verification_id}/status`],
+      ['POST', `/compliance/kyc/${verification_id}/review`, { approved: true }],
+      ['GET', `/regulatory/sars/${sar.id}`],
+      ['POST', `/regulatory/sars/${sar.id}/file`, {}],
+      ['POST', '/regulatory/sars', report],
+    ];
+    for (const [method, path, body] of refused) {
+      expect((await attempt(method, path, body, token)).status, `${method} ${path}`).toBe(403);
+    }
+    const ids = (rows: { id: string }[]) => rows.map((row) => row.id);
+    expect(ids((await attempt('GET', '/customers', undefined, token)).body.customers)).toEqual([owner]);
+    expect((await attempt('GET', '/compliance/kyc', undefined, token)).body.verifications).toEqual([]);
+    expect((await attempt('GET', '/regulatory/sars', undefined, token)).body.reports).toEqual([]);
+    const screenings = (await attempt('GET', '/regulatory/screenings', undefined, token)).body.screenings;
+    expect(screenings.map((row: { customer_id: string }) => row.customer_id)).toEqual([owner]);
+  });
+
+  it('lets an agent serve a customer it onboarded before they have an account', async () => {
+    const token = await agent('greeter', 'ADMIN', ['CUSTOMER_READ', 'CUSTOMER_WRITE', 'ACCOUNT_WRITE'], { account_patterns: ['CH-*'] });
+    const mine = await attempt('POST', '/customers', { type: 'INDIVIDUAL', name: 'Fresh Face', legal_first_name: 'Fresh', legal_last_name: 'Face' }, token);
+    expect((await attempt('GET', `/customers/${mine.body.id}`, undefined, token)).status).toBe(200);
+    expect((await attempt('POST', '/accounts', { type: 'CH', segment: 'RETL', owner_id: mine.body.id }, token)).status).toBe(201);
+  });
+
   it('shows and decides only disputes over accounts in scope', async () => {
     const shop = await bank.account(await bank.customer('Shop Keeper'), 'MC');
     const { id: transaction_id } = await bank.call('POST', '/transactions', pay(account, shop, 100), 201);

@@ -14,7 +14,7 @@ import { createAccountService } from '../services/accounts';
 import { createLedgerService } from '../services/ledger';
 import { requireCapability, requireAccountAccess } from '../middleware/auth';
 import { Errors, errorResponse, handleError } from '../utils/errors';
-import { withMovementLimits } from './helpers';
+import { assertCustomerAccess, withMovementLimits } from './helpers';
 import { isValidAccountId } from '../utils/account-id';
 
 type Env = {
@@ -37,6 +37,7 @@ accounts.post(
       const agentId = c.get('agentId');
       const accountService = createAccountService(c.env.DB);
 
+      await assertCustomerAccess(c, request.owner_id);
       const create = () => accountService.createAccount(request, agentId);
       const deposit = request.initial_deposit?.value ?? 0;
       const account =

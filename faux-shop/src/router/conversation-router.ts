@@ -62,12 +62,7 @@ export class ConversationRouter {
     const startTime = Date.now();
     const warnings: string[] = [];
 
-    // Step 1: Get or create session. A session belongs to a customer record, so a
-    // newcomer needs one first.
-    await this.env.DB
-      .prepare('INSERT OR IGNORE INTO customers (id) VALUES (?)')
-      .bind(request.customerId)
-      .run();
+    // Step 1: Get or create session
     let session = await this.sessionManager.getOrCreateSession(
       request.sessionId,
       request.customerId

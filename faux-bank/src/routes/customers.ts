@@ -15,10 +15,16 @@ import {
 import { createCustomerService } from '../services/customers';
 import { requireCapability } from '../middleware/auth';
 import { Errors, errorResponse, handleError } from '../utils/errors';
-import { Env } from './helpers';
+import { customerScope } from '../services/account-scope';
+import { assertCustomerAccess, Env } from './helpers';
 
 const customers = new Hono<{ Bindings: Env }>();
 customers.onError((error, c) => errorResponse(c, handleError(error)));
+
+customers.use('/:customerId/*', async (c, next) => {
+  await assertCustomerAccess(c, c.req.param('customerId'));
+  return next();
+});
 
 const ListCustomersQuery = z.object({
   q: z.string().max(64).optional(),
@@ -46,7 +52,13 @@ customers.get(
   '/',
   requireCapability('CUSTOMER_READ'),
   zValidator('query', ListCustomersQuery),
-  async (c) => c.json(await createCustomerService(c.env.DB).listCustomers(c.req.valid('query')))
+  async (c) =>
+    c.json(
+      await createCustomerService(c.env.DB).listCustomers({
+        ...c.req.valid('query'),
+        scope: customerScope(c.get('agent')),
+      })
+    )
 );
 
 /** GET /customers/:customerId - Get a customer profile */

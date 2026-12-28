@@ -3,6 +3,7 @@ import type { Env } from '../../types';
 import type { AssembledContext } from '../../session/context-assembly';
 import type { Logger } from '../../observability/logger';
 import { BaseAgent, type AgentResponse } from '../base-agent';
+import { askClaude } from '../claude';
 import type { ProposedAction } from '../../types/validation';
 import type { GenerationTask, ImageVersion } from '../../types/session';
 
@@ -43,8 +44,7 @@ export class GenerationAgent extends BaseAgent {
     super(env, {
       agentId: 'generation',
       systemPrompt: GENERATION_PROMPT,
-      maxTokens: 1024,
-      temperature: 0.8, // More creative
+      maxTokens: 8000,
     }, logger);
     this.imagesStore = env.IMAGES;
   }
@@ -138,43 +138,31 @@ export class GenerationAgent extends BaseAgent {
   }
 
   async refinePrompt(originalPrompt: string, refinementRequest: string): Promise<string> {
-    // Use Claude to refine the prompt
-    const response = await this.anthropic.messages.create({
-      model: 'claude-sonnet-4-20250514',
-      max_tokens: 512,
-      system: 'You are a prompt engineering expert. Refine image generation prompts to be more detailed and evocative while preserving the original intent. Return only the refined prompt, no explanation.',
-      messages: [{
-        role: 'user',
-        content: `Original prompt: "${originalPrompt}"\n\nRefinement request: "${refinementRequest}"\n\nProvide a refined prompt:`,
-      }],
-    });
-
-    const content = response.content[0];
-    if (content.type === 'text') {
-      return content.text.trim();
-    }
-    return originalPrompt;
+    return (
+      await askClaude(this.anthropic, {
+        maxTokens: 8000,
+        system: 'You are a prompt engineering expert. Refine image generation prompts to be more detailed and evocative while preserving the original intent. Return only the refined prompt, no explanation.',
+        messages: [{
+          role: 'user',
+          content: `Original prompt: "${originalPrompt}"\n\nRefinement request: "${refinementRequest}"\n\nProvide a refined prompt:`,
+        }],
+      })
+    ).trim();
   }
 
   async suggestVariations(prompt: string): Promise<string[]> {
-    const response = await this.anthropic.messages.create({
-      model: 'claude-sonnet-4-20250514',
-      max_tokens: 512,
+    const text = await askClaude(this.anthropic, {
+      maxTokens: 8000,
       system: 'You are a creative assistant. Suggest 3 interesting variations of image prompts. Return each variation on a new line, numbered 1-3.',
       messages: [{
         role: 'user',
         content: `Suggest 3 creative variations of this prompt: "${prompt}"`,
       }],
     });
-
-    const content = response.content[0];
-    if (content.type === 'text') {
-      return content.text
-        .split('\n')
-        .filter(line => /^\d/.test(line.trim()))
-        .map(line => line.replace(/^\d+[\.\)]\s*/, '').trim())
-        .filter(Boolean);
-    }
-    return [];
+    return text
+      .split('\n')
+      .filter(line => /^\d/.test(line.trim()))
+      .map(line => line.trim().replace(/^\d+[\.\)]\s*/, '').trim())
+      .filter(Boolean);
   }
 }

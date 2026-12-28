@@ -3,13 +3,15 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import type { Env } from './types';
 import { Logger } from './observability/logger';
+import { authenticate, isOperator, registerCustomer, reissueToken } from './auth';
 import { ConversationRouter } from './router/conversation-router';
 import { DEFAULT_PRICING_CONFIG, type PricingConfig } from './types/pricing';
 import { z } from 'zod';
 
 const ConversationBody = z.object({
   sessionId: z.string().max(64).optional(),
-  customerId: z.string().min(1).max(64),
+  /** Not needed: the token says who is asking. If given, it has to agree. */
+  customerId: z.string().optional(),
   message: z.string().min(1),
   workflow: z.enum(['generation', 'customer_service', 'checkout', 'browsing']).optional(),
 });
@@ -45,11 +47,27 @@ app.get('/health', (c) => {
   });
 });
 
+const signInRequired = { error: 'Sign in first: send a customer token as a Bearer token' };
+
+// Become a customer. The token is shown only in this response.
+app.post('/api/customers', async (c) => c.json(await registerCustomer(c.env.DB), 201));
+
+// Give a customer a new token, for one who lost theirs (operators only)
+app.post('/api/customers/:customerId/token', async (c) => {
+  if (!(await isOperator(c))) return c.json({ error: 'Operators only' }, 403);
+  const customerId = c.req.param('customerId');
+  const token = await reissueToken(c.env.DB, customerId);
+  return token ? c.json({ customerId, token }) : c.json({ error: 'Customer not found' }, 404);
+});
+
 // Main conversation endpoint
 app.post('/api/conversation', async (c) => {
   const logger = c.get('logger' as never) as Logger;
 
   try {
+    const customerId = await authenticate(c);
+    if (!customerId) return c.json(signInRequired, 401);
+
     const parsed = ConversationBody.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) {
       const issue = parsed.error.issues[0];
@@ -57,9 +75,13 @@ app.post('/api/conversation', async (c) => {
       return c.json({ error: field ? `${field}: ${issue.message}` : 'Expected a JSON object' }, 400);
     }
 
+    if (parsed.data.customerId && parsed.data.customerId !== customerId) {
+      return c.json({ error: 'That is not your customer ID' }, 403);
+    }
+
     // Process conversation
     const router = new ConversationRouter(c.env, logger);
-    const response = await router.process(parsed.data);
+    const response = await router.process({ ...parsed.data, customerId });
 
     return c.json(response);
   } catch (error) {
@@ -82,12 +104,16 @@ app.get('/api/session/:sessionId', async (c) => {
   const sessionId = c.req.param('sessionId');
 
   try {
+    const customerId = await authenticate(c);
+    if (!customerId) return c.json(signInRequired, 401);
+
     const result = await c.env.DB
       .prepare('SELECT * FROM sessions WHERE id = ?')
       .bind(sessionId)
       .first();
 
-    if (!result) {
+    // Someone else's session is not told apart from one that does not exist
+    if (!result || result.customer_id !== customerId) {
       return c.json({ error: 'Session not found' }, 404);
     }
 
@@ -170,6 +196,10 @@ app.get('/api/customer/:customerId', async (c) => {
   const customerId = c.req.param('customerId');
 
   try {
+    const signedIn = await authenticate(c);
+    if (!signedIn) return c.json(signInRequired, 401);
+    if (signedIn !== customerId) return c.json({ error: 'Customer not found' }, 404);
+
     const result = await c.env.DB
       .prepare('SELECT * FROM customers WHERE id = ?')
       .bind(customerId)

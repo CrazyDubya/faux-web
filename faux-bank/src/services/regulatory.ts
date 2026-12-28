@@ -31,6 +31,7 @@ import { Errors } from '../utils/errors';
 import { getNow } from '../utils/clock';
 import { compareNames, normalizeName } from '../utils/name-match';
 import { addDays, addBusinessDays, toBusinessDate } from '../utils/dates';
+import { CustomerScope } from './account-scope';
 import { SYSTEM_ACCOUNTS } from './system-accounts';
 
 /**
@@ -53,6 +54,7 @@ export interface StructuringDetectionResult {
 }
 
 export interface ListReportsOptions {
+  scope?: CustomerScope;
   status?: ReportStatus;
   customer_id?: string;
   from_date?: string;
@@ -64,7 +66,11 @@ export interface RegulatoryService {
   // Sanctions screening
   screenName(request: ScreenNameRequest): Promise<SanctionsScreening>;
   getScreening(screeningId: string): Promise<SanctionsScreening | null>;
-  listScreenings(options?: { status?: ScreeningStatus; limit?: number }): Promise<SanctionsScreening[]>;
+  listScreenings(options?: {
+    status?: ScreeningStatus;
+    limit?: number;
+    scope?: CustomerScope;
+  }): Promise<SanctionsScreening[]>;
   reviewScreening(
     screeningId: string,
     request: ReviewScreeningRequest,
@@ -198,9 +204,9 @@ export function createRegulatoryService(db: D1Database): RegulatoryService {
       return row ? mapRowToScreening(row) : null;
     },
 
-    async listScreenings(options: { status?: ScreeningStatus; limit?: number } = {}) {
-      let query = `SELECT * FROM sanctions_screenings WHERE 1 = 1`;
-      const params: unknown[] = [];
+    async listScreenings(options = {}) {
+      let query = `SELECT * FROM sanctions_screenings WHERE ${options.scope?.on('customer_id') ?? '1'}`;
+      const params: unknown[] = [...(options.scope?.params() ?? [])];
 
       if (options.status) {
         query += ` AND status = ?`;
@@ -678,8 +684,8 @@ function buildReportQuery(
   options: ListReportsOptions,
   dateColumn: string
 ): { query: string; params: unknown[] } {
-  let query = `SELECT * FROM ${table} WHERE 1 = 1`;
-  const params: unknown[] = [];
+  let query = `SELECT * FROM ${table} WHERE ${options.scope?.on('customer_id') ?? '1'}`;
+  const params: unknown[] = [...(options.scope?.params() ?? [])];
 
   if (options.status) {
     query += ` AND status = ?`;

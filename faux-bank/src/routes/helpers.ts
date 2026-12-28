@@ -2,6 +2,7 @@ import { Context } from 'hono';
 import { createAgentService } from '../services/agents';
 import { checkTransactionRateLimit, reserveDailyAmount } from '../middleware/rate-limit';
 import { TransactionType } from '../types';
+import { customerScope } from '../services/account-scope';
 import { Errors } from '../utils/errors';
 
 export type Env = {
@@ -21,6 +22,20 @@ export function assertAccountAccess(c: Context, ...accountIds: string[]): void {
       throw Errors.insufficientPermissions(`Access denied to account ${accountId}`);
     }
   }
+}
+
+/** Throw unless the calling agent's scope covers a customer. None is not covered. */
+export async function assertCustomerAccess(c: Context, customerId: string | undefined): Promise<void> {
+  const agent = c.get('agent');
+  if (!agent.account_patterns?.length) return;
+  const scope = customerScope(agent);
+  const covered =
+    customerId !== undefined &&
+    (await c.env.DB
+      .prepare(`SELECT id FROM customers WHERE id = ? AND ${scope.on('customers.id')}`)
+      .bind(customerId, ...scope.params())
+      .first());
+  if (!covered) throw Errors.insufficientPermissions('Access denied to this customer');
 }
 
 /** Throw unless the calling agent may post this type of transaction. */

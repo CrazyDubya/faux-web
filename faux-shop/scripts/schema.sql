@@ -5,6 +5,7 @@
 CREATE TABLE IF NOT EXISTS customers (
     id TEXT PRIMARY KEY,
     email TEXT UNIQUE,
+    token_hash TEXT UNIQUE, -- SHA-256 of the customer's sign-in token
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     standing TEXT NOT NULL DEFAULT 'good' CHECK (standing IN ('good', 'watch', 'restricted', 'banned')),
     tier TEXT NOT NULL DEFAULT 'standard' CHECK (tier IN ('standard', 'silver', 'gold', 'platinum')),
